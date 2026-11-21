@@ -30,12 +30,12 @@ resume preview, not a live AI session. [Text version and reproduction](docs/demo
   extra Python packages. Optional shell integration checks accounts before launching
   the usual CLI.
 
-| | Claude Code | Codex / ChatGPT |
-| --- | --- | --- |
-| Account registration and switching | Yes | Yes; subscription login with file storage |
-| Usage | Provider usage endpoint and status-line data | Codex account limits API and local session records |
-| Switching a running session | Can be picked up by Claude Code; timing depends on its credential cache/version | `mag use` applies the login to the shared server once all conversations are idle |
-| Interrupted-session discovery and resume | Yes, for recognized local session records | Not implemented |
+| | Claude Code | Codex / ChatGPT | Antigravity CLI (`agy`, macOS) |
+| --- | --- | --- | --- |
+| Account registration and switching | Yes | Yes; subscription login with file storage | Yes; Google sign-in stored in the keychain |
+| Usage | Provider usage endpoint and status-line data | Codex account limits API and local session records | `agy -p /usage` for the signed-in account; others show their last reading |
+| Switching a running session | Can be picked up by Claude Code; timing depends on its credential cache/version | `mag use` applies the login to the shared server once all conversations are idle | Applies to `agy` started after the switch |
+| Interrupted-session discovery and resume | Yes, for recognized local session records | Not implemented | Not implemented |
 
 Switching stays within each provider. It does not move a Claude conversation into
 Codex, increase a subscription's allowance, or guarantee uninterrupted work.
@@ -88,6 +88,9 @@ Register the account you are already using. Choose the provider you need:
 claude auth login
 mag add main
 
+# Antigravity CLI: sign in inside agy first, then save the current account
+mag add agy --provider antigravity
+
 # Codex: ChatGPT subscription login, using the default file credential store
 codex login
 mag add codex-main --provider codex
@@ -97,6 +100,7 @@ mag add codex-main --provider codex
 (the default location, or under `CODEX_HOME`).
 Custom `CODEX_HOME`, keyring-only storage, and API-key accounts are not supported.
 Check the [Codex setup notes](docs/guide.md#codex-setup) before registering an account.
+For Antigravity CLI, see the [Antigravity setup notes](docs/guide.md#antigravity-cli-setup).
 
 Add another account through the CLI's normal login flow in a temporary profile:
 

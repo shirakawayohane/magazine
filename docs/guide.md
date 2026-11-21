@@ -108,6 +108,48 @@ servers are not updated and may still require their own restart. Older Codex
 versions and Windows live handover have not been verified. Magazine does not
 fall back to automatically restarting an unsupported server.
 
+## Antigravity CLI setup
+
+Magazine supports the Antigravity CLI (`agy`) on macOS. `agy` keeps its Google
+sign-in in the login keychain (service `gemini`, account `antigravity`); magazine
+reads and replaces that item with the same `security` tool `agy` uses, so no keychain
+prompt appears. API-key (`GEMINI_API_KEY`) and Application Default Credentials
+sign-ins are not managed.
+
+```sh
+agy                                   # sign in inside agy if you have not yet
+mag add agy --provider antigravity    # save the account agy is signed in to
+mag limits                            # Gemini and Claude/GPT windows
+mag use agy                           # switch agy to this account
+```
+
+**Usage.** Magazine runs `agy -p /usage --output-format json`, which answers from
+the account quota without starting an agent turn or spending quota. It takes a few
+seconds, so a reading is reused for a minute. Only the account `agy` is signed in
+to can be measured; other Antigravity accounts show the last reading taken while
+they were in use. Magazine never starts `agy` when no sign-in is stored, and it
+starts it with browser opening disabled, so a status check cannot open a Google
+sign-in page.
+
+**Switching.** `mag use`, `mag next --provider antigravity`, and `mag watch` replace
+the keychain item. An `agy` session that is already open keeps the sign-in it
+started with; start `agy` again to use the new account. If you sign in again inside
+`agy`, magazine notices the new sign-in and updates the stored copy for that account.
+
+**Automatic switching.** `mag watch` reads Antigravity usage at the same interval as
+the Claude usage check (`--api-interval`, five minutes by default). It looks only at
+the quota group that contains the model selected in `agy`'s settings, because
+Gemini and Claude/GPT groups are counted separately.
+
+**Signing in to another account (experimental).** `mag login antigravity ALIAS`
+starts `agy` with a throwaway home directory and tells it that it is running over
+SSH, so `agy` stores the new sign-in in a file there instead of the keychain. Sign in,
+quit `agy`, and magazine registers the account and deletes the throwaway directory.
+The file layout is not documented by `agy`; if magazine cannot find the sign-in, it
+says so and registers nothing.
+
+A main account and the usage relay are not available for Antigravity.
+
 ## Account management
 
 `mag add <name>` saves the currently signed-in Claude account. Add `--provider codex`

@@ -1429,6 +1429,9 @@ def print_codex_sync_status():
 
 
 def print_codex_switch_note(prov: str, name: str) -> None:
+    if prov == "antigravity":
+        print(agy_switch_note())
+        return
     if prov != "codex":
         return
     note = codex_switch_note(name)
@@ -1702,6 +1705,379 @@ def find_claude_bin() -> str:
     return "claude"
 
 
+# ── Antigravity CLI (agy) ───────────────────────────────────────────────
+# agy はログインを macOS キーチェーンの service="gemini" / account="antigravity" に置く。
+# 形式は zalando/go-keyring の "go-keyring-base64:" + base64(JSON) で、中身は
+# {"token": {access_token, refresh_token, expiry, ...}, "auth_method", "id_token_email"}。
+# agy はこの項目を /usr/bin/security 経由で読み書きするので、magazine も同じ道具で
+# 読み書きすれば確認ダイアログは出ない。
+#
+# Google の refresh token は更新しても変わらない（Anthropic / OpenAI と違って回らない）。
+# 保管庫のコピーは、使用中に agy がアクセストークンを更新しても失効しない。
+#
+# 使用量は `agy -p /usage --output-format json` で読む（推論を走らせず枠も消費しない）。
+# 読めるのはログイン中のアカウントの分だけなので、他のアカウントは使用中だったときの
+# 記録を出す。ログイン情報が無いと agy はブラウザで Google のログインを開くので、
+# magazine から起動するときはログイン済みであることを確かめ、さらにブラウザを開く
+# コマンドを何もしないものに差し替える（勝手にログイン画面を出さないため）。
+AGY_LIVE_SERVICE = "gemini"
+AGY_LIVE_ACCOUNT = "antigravity"
+AGY_MAG_SERVICE = "claude-magazine-antigravity"
+AGY_KEYRING_PREFIX = "go-keyring-base64:"
+AGY_USAGE_TTL = 60.0            # この秒数以内の記録があれば agy を起動し直さない
+AGY_USAGE_TIMEOUT = 45.0
+AGY_SETTINGS_PATH = os.path.join(HOME, ".gemini", "antigravity-cli", "settings.json")
+
+
+def find_agy_bin() -> str:
+    for c in (os.environ.get("AGY_BIN"), shutil.which("agy"), os.path.expanduser("~/.local/bin/agy"),
+              "/opt/homebrew/bin/agy", "/usr/local/bin/agy"):
+        if c and os.path.exists(c):
+            return c
+    return "agy"
+
+
+def agy_decode(raw: str) -> dict | None:
+    """キーチェーンの値（go-keyring 形式、または素の JSON）を dict にする。"""
+    raw = (raw or "").strip()
+    try:
+        if raw.startswith(AGY_KEYRING_PREFIX):
+            raw = base64.b64decode(raw[len(AGY_KEYRING_PREFIX):]).decode("utf-8")
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def agy_encode(cred: dict) -> str:
+    body = json.dumps(cred, separators=(",", ":")).encode("utf-8")
+    return AGY_KEYRING_PREFIX + base64.b64encode(body).decode("ascii")
+
+
+def agy_refresh_token(cred: dict | None) -> str | None:
+    return ((cred or {}).get("token") or {}).get("refresh_token")
+
+
+def agy_identity(cred: dict) -> dict:
+    email = (cred or {}).get("id_token_email")
+    if not email:
+        email = jwt_claims(((cred or {}).get("token") or {}).get("id_token") or "").get("email")
+    return {"email": email or "unknown", "auth_method": (cred or {}).get("auth_method")}
+
+
+def agy_live_auth() -> dict | None:
+    """agy が今使っているログイン。macOS 以外（保存先が未確認）では None。"""
+    if not use_keychain():
+        return None
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", AGY_LIVE_SERVICE,
+                            "-a", AGY_LIVE_ACCOUNT, "-w"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return agy_decode(r.stdout) if r.returncode == 0 else None
+
+
+def agy_write_live(cred: dict) -> None:
+    r = subprocess.run(["security", "add-generic-password", "-U", "-s", AGY_LIVE_SERVICE,
+                        "-a", AGY_LIVE_ACCOUNT, "-w", agy_encode(cred)],
+                       capture_output=True, text=True, timeout=15)
+    if r.returncode != 0:
+        raise RuntimeError(T(f"keychain write failed: {r.stderr.strip()}",
+                             f"キーチェーンへの書き込みに失敗: {r.stderr.strip()}"))
+
+
+def agy_install_auth(cred: dict) -> None:
+    """agy のログインを差し替える。書いた内容を読み戻して確かめ、違えば元へ戻す。"""
+    if not agy_refresh_token(cred):
+        raise RuntimeError(T("The Antigravity credential to activate is malformed",
+                             "有効化しようとした Antigravity の認証情報が壊れています"))
+    if not use_keychain():
+        raise RuntimeError(T("Antigravity switching is only supported on macOS for now",
+                             "Antigravity の切り替えは今のところ macOS のみ対応です"))
+    before = agy_live_auth()
+    agy_write_live(cred)
+    if agy_refresh_token(agy_live_auth()) != agy_refresh_token(cred):
+        if before:
+            agy_write_live(before)
+        raise RuntimeError(T("Antigravity credential write-back check failed (rolled back)",
+                             "Antigravity 認証の書き戻し確認に失敗（元に戻しました）"))
+
+
+def agy_stored_auth(slug: str) -> dict | None:
+    return kc_read(AGY_MAG_SERVICE, slug)
+
+
+def agy_store_auth(slug: str, cred: dict) -> None:
+    kc_write(AGY_MAG_SERVICE, slug, cred)
+
+
+def agy_sync_live() -> str | None:
+    """agy が今ログインしているアカウントの slug（未登録なら None）。
+
+    同じ refresh token を持つ弾がそれ。agy で同じアカウントにログインし直すと
+    refresh token が変わるので、そのときはメールで突き合わせて保管庫を最新にする。
+    """
+    if not accounts_of("antigravity"):
+        return None
+    live = agy_live_auth()
+    rt = agy_refresh_token(live)
+    if not rt:
+        return None
+    accs = accounts_of("antigravity")
+    for a in accs:
+        if agy_refresh_token(agy_stored_auth(a["slug"])) == rt:
+            return a["slug"]
+    email = (agy_identity(live)["email"] or "").lower()
+    for a in accs:
+        if email and email != "unknown" and (a.get("email") or "").lower() == email:
+            agy_store_auth(a["slug"], live)
+            log(f"sync[antigravity]: {a['slug']} の保管トークンを agy の最新ログインに更新")
+            return a["slug"]
+    return None
+
+
+def agy_quiet_env() -> dict:
+    """ブラウザを開けない状態で agy を起動するための環境変数。
+
+    agy はログイン情報が見つからないと `open <URL>` で Google のログインを開く。
+    PATH の先頭に何もしない open / xdg-open を置き、勝手に画面が出ないようにする。
+    """
+    d = os.path.join(ROOT, "agy-noopen")
+    for name in ("open", "xdg-open"):
+        path = os.path.join(d, name)
+        if not os.path.exists(path):
+            os.makedirs(d, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n# magazine: agy からブラウザを開かせない\nexit 0\n")
+            os.chmod(path, 0o755)
+    env = dict(os.environ)
+    env["PATH"] = d + os.pathsep + env.get("PATH", "")
+    env["BROWSER"] = "true"
+    return env
+
+
+def agy_group_label(name: str) -> str:
+    n = (name or "").strip()
+    low = n.lower()
+    if low == "gemini models":
+        return "Gemini"
+    if low.startswith("claude and gpt"):
+        return "Claude/GPT"
+    return re.sub(r"\s+models$", "", n, flags=re.I) or "?"
+
+
+def agy_windows(groups: list) -> list:
+    """/usage の groups を magazine の枠（使用率 %）の並びにする。"""
+    out = []
+    for g in groups or []:
+        for b in (g or {}).get("buckets") or []:
+            frac = b.get("remaining_fraction")
+            if frac is None:
+                continue
+            win = b.get("window") or ""
+            wl = {"5h": T("5-hour", "5時間"), "weekly": T("weekly", "週次")}.get(win, win or b.get("name") or "?")
+            used = max(0.0, min(100.0, (1.0 - float(frac)) * 100.0))
+            out.append({"label": f"{agy_group_label(g.get('name'))} {wl}", "pct": round(used, 1),
+                        "resets_at": parse_iso(b.get("reset_time")),
+                        "kind": {"5h": "five_hour", "weekly": "seven_day"}.get(win),
+                        "group": g.get("name"), "models": g.get("description") or ""})
+    return out
+
+
+def agy_fetch_usage(timeout: float = AGY_USAGE_TIMEOUT) -> dict:
+    """ログイン中のアカウントの使用量を agy に聞く。"""
+    res = {"windows": [], "error": None}
+    if not agy_refresh_token(agy_live_auth()):
+        # ログイン情報が無いまま起動すると agy がログイン画面を開こうとする
+        res["error"] = T("agy is not signed in — run `agy` and sign in",
+                         "agy にログインしていません — `agy` を起動してログインしてください")
+        res["signed_out"] = True
+        return res
+    cwd = os.path.dirname(AGY_SETTINGS_PATH)
+    try:
+        r = subprocess.run([find_agy_bin(), "-p", "/usage", "--output-format", "json"],
+                           cwd=cwd if os.path.isdir(cwd) else HOME, env=agy_quiet_env(),
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        res["error"] = T("agy not found", "agy が見つかりません")
+        return res
+    except subprocess.TimeoutExpired:
+        res["error"] = T("agy did not answer in time", "agy が時間内に応答しませんでした")
+        return res
+    except OSError as e:
+        res["error"] = str(e)[:80]
+        return res
+    data = None
+    for line in reversed((r.stdout or "").strip().splitlines()):
+        try:
+            data = json.loads(line)
+            break
+        except ValueError:
+            continue
+    if not isinstance(data, dict):
+        res["error"] = T("could not read agy's usage output", "agy の使用量の出力を読めませんでした")
+        return res
+    if data.get("status") != "SUCCESS":
+        err = str(data.get("error") or "")
+        if "authentic" in err.lower():
+            res["error"] = T("agy needs you to sign in again — run `agy` and sign in",
+                             "agy のログインが切れています — `agy` を起動してログインし直してください")
+            res["signed_out"] = True
+        else:
+            res["error"] = err[:80] or T("agy returned an error", "agy がエラーを返しました")
+        return res
+    groups = ((data.get("command") or {}).get("data") or {}).get("groups") or []
+    res["windows"] = agy_windows(groups)
+    res["ts"] = now()
+    if not res["windows"]:
+        res["error"] = T("agy reported no usage windows", "agy が使用量の枠を返しませんでした")
+    return res
+
+
+def agy_usage_snapshot(slug: str, refresh: bool = False, live_slug: str | None = "?") -> dict:
+    """表示用の残量。ログイン中のアカウントなら実測し、それ以外は前回の記録を出す。"""
+    row = {"windows": [], "note": None}
+    if live_slug == "?":
+        live_slug = agy_sync_live()
+    old = known_limits(slug)
+    if live_slug == slug:
+        if (not refresh and old and old.get("windows")
+                and now() - (old.get("ts") or 0) < AGY_USAGE_TTL):
+            row.update({"windows": old["windows"], "observed_ts": old.get("ts")})
+            return row
+        u = agy_fetch_usage()
+        if u["windows"]:
+            row.update({"windows": u["windows"], "observed_ts": u["ts"]})
+            record_limits(slug, {"windows": u["windows"], "ts": u["ts"]})
+            return row
+        row["note"] = u.get("error")
+    elif not old:
+        row["note"] = T("never observed — usage is recorded while this account is signed in to agy",
+                        "未観測 — agy でこのアカウントを使っている間に記録します")
+        return row
+    else:
+        row["note"] = T("not signed in to agy now; showing the last reading",
+                        "今は agy で使っていないため、前回の記録を表示")
+    if old and old.get("windows"):
+        row["windows"] = old["windows"]
+        row["stale_ts"] = old.get("ts")
+    return row
+
+
+def agy_active_model() -> str:
+    """agy の設定で選ばれているモデル名（"Gemini 4 Neon (High)" → "gemini 4 neon"）。"""
+    model = str((read_json(AGY_SETTINGS_PATH, {}) or {}).get("model") or "")
+    return re.sub(r"\s*\(.*\)\s*$", "", model).strip().lower()
+
+
+def agy_relevant_windows(windows: list, model: str | None = None) -> list:
+    """自動切替の判定に使う枠。選んでいるモデルの属するグループに絞る。
+
+    グループは別勘定（Gemini を使い切っても Claude/GPT は使える）なので、
+    使っていないグループが満杯でも切り替えない。モデルが分からなければ全部を見る。
+    """
+    model = agy_active_model() if model is None else model
+    if model:
+        mine = [w for w in windows if model in (w.get("models") or "").lower()
+                or model in (w.get("group") or "").lower()]
+        if mine:
+            return mine
+    return list(windows)
+
+
+def agy_switch_note() -> str:
+    return T("  agy sessions that are already open keep the old sign-in; start agy again to use this account.",
+             "  起動中の agy は前のログインのままです。agy を起動し直すとこのアカウントで動きます。")
+
+
+def agy_watch_tick(threshold: float) -> None:
+    """mag watch から定期的に呼ぶ。選んでいるモデルの枠が閾値に達したら次へ移る。"""
+    if not accounts_of("antigravity"):
+        return
+    cur = agy_sync_live()
+    if not cur:
+        return
+    if get_current("antigravity") != cur:
+        set_current("antigravity", cur)
+    snap = agy_usage_snapshot(cur, refresh=True, live_slug=cur)
+    rel = [w for w in agy_relevant_windows(snap["windows"]) if w.get("pct") is not None]
+    if not rel or snap.get("stale_ts"):
+        return
+    worst = max(rel, key=lambda w: w["pct"])
+    if worst["pct"] < usage_threshold(cur, threshold, "antigravity") or not has_spare(cur, "antigravity"):
+        return
+    set_cooldown(cur, worst.get("kind"), worst.get("resets_at"))
+    nxt, _r = next_slug(cur, probe_all=False, provider="antigravity")
+    if nxt and do_load(nxt, f"antigravity {worst['label']} {worst['pct']:.0f}%"):
+        lbl = label_of(nxt)
+        log(f"hotswap[antigravity]: {cur} → {nxt} ({worst['label']} {worst['pct']:.0f}%)")
+        notify("🔫 claude-magazine", f"Antigravity {worst['label']} {worst['pct']:.0f}% → {lbl} に切り替え"
+                                     "（起動中の agy は再起動で反映）")
+
+
+def _agy_find_cred(obj, depth: int = 0) -> dict | None:
+    if depth > 6:
+        return None
+    if isinstance(obj, dict):
+        tok = obj.get("token")
+        if isinstance(tok, dict) and tok.get("refresh_token"):
+            return obj
+        if obj.get("refresh_token") and obj.get("access_token"):
+            return {"token": obj}
+        for v in obj.values():
+            hit = _agy_find_cred(v, depth + 1)
+            if hit:
+                return hit
+    elif isinstance(obj, list):
+        for v in obj:
+            hit = _agy_find_cred(v, depth + 1)
+            if hit:
+                return hit
+    return None
+
+
+def collect_isolated_agy(home: str) -> tuple[dict | None, dict | None, str | None]:
+    """使い捨て HOME でのログイン結果を探す。
+
+    SSH 接続中と判断した agy は、キーチェーンではなく HOME 配下のファイルに
+    ログインを保存する。ファイル名は公開されていないので、refresh token を持つ
+    JSON（go-keyring 形式を含む）を探して拾う。
+    """
+    found = []
+    for root, _dirs, files in os.walk(home):
+        for name in files:
+            path = os.path.join(root, name)
+            try:
+                if os.path.getsize(path) > 2 * 1024 * 1024:
+                    continue
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            if "refresh_token" not in text and AGY_KEYRING_PREFIX not in text:
+                continue
+            data = agy_decode(text)
+            if data is None and AGY_KEYRING_PREFIX in text:
+                m = re.search(re.escape(AGY_KEYRING_PREFIX) + r"[A-Za-z0-9+/=]+", text)
+                data = agy_decode(m.group(0)) if m else None
+            cred = _agy_find_cred(data) if data is not None else None
+            if cred:
+                found.append((os.path.relpath(path, home), cred))
+    if not found:
+        return None, None, T("no credential was produced (login cancelled, or agy stored it somewhere magazine does not know)",
+                             "認証情報が得られませんでした（ログイン中止、または agy の保存先が magazine の想定と違う）")
+    rel, cred = found[0]
+    log(f"login[antigravity]: 使い捨て HOME の {rel} から認証情報を回収")
+    cred = dict(cred)
+    ident = agy_identity(cred)
+    if ident["email"] == "unknown":
+        return None, None, T("could not determine the email of the account you signed in to",
+                             "ログインしたアカウントのメールを特定できませんでした")
+    cred.setdefault("id_token_email", ident["email"])
+    cred.setdefault("auth_method", "consumer")
+    return cred, agy_identity(cred), None
+
+
 def auth_status() -> dict:
     """`claude auth status` の内容。claude が無い環境では空を返す。
 
@@ -1921,6 +2297,12 @@ def reconcile_current() -> dict:
         set_current("codex", matched)
         fixed["codex"] = matched
         log(f"reconcile: codex の現在弾を {matched} に修正")
+
+    matched = agy_sync_live()
+    if matched and get_current("antigravity") != matched:
+        set_current("antigravity", matched)
+        fixed["antigravity"] = matched
+        log(f"reconcile: antigravity の現在弾を {matched} に修正")
     return fixed
 
 
@@ -2097,6 +2479,19 @@ def _do_load(slug: str, reason: str = "") -> bool:
             print(T(f"✗ failed to activate {name}: {e}", f"✗ {name} への切り替えに失敗: {e}"), file=sys.stderr)
             log(f"load failed: {slug}: {e}")
             return False
+    elif prov == "antigravity":
+        cred = agy_stored_auth(slug)
+        if not cred:
+            print(T(f"✗ {name}: no stored credential in keychain", f"✗ {name}: Keychain に認証情報がありません"), file=sys.stderr)
+            return False
+        # 今の agy のログインが登録済みアカウントの新しいログインなら、先に保管庫へ退避する
+        agy_sync_live()
+        try:
+            agy_install_auth(cred)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+            print(T(f"✗ failed to activate {name}: {e}", f"✗ {name} への切り替えに失敗: {e}"), file=sys.stderr)
+            log(f"load failed: {slug}: {e}")
+            return False
     else:
         oauth = stored_oauth(slug)
         if not oauth:
@@ -2208,11 +2603,11 @@ def slugify(email: str) -> str:
 
 
 def slug_for(prov: str, email: str) -> str:
-    return ("cx-" if prov == "codex" else "") + slugify(email)
+    return {"codex": "cx-", "antigravity": "agy-"}.get(prov, "") + slugify(email)
 
 
 def store_credential(prov: str, slug: str, cred: dict) -> None:
-    (codex_store_auth if prov == "codex" else store_oauth)(slug, cred)
+    {"codex": codex_store_auth, "antigravity": agy_store_auth}.get(prov, store_oauth)(slug, cred)
 
 
 def refresh_entry(entry: dict, prov: str, cred: dict, ident: dict) -> None:
@@ -2220,6 +2615,8 @@ def refresh_entry(entry: dict, prov: str, cred: dict, ident: dict) -> None:
     entry["email"] = ident["email"]
     if prov == "codex":
         entry.update({"plan": ident.get("plan"), "account_id": ident.get("account_id")})
+    elif prov == "antigravity":
+        entry.update({"auth_method": ident.get("auth_method")})
     else:
         entry.update({"subscription": cred.get("subscriptionType"), "tier": cred.get("rateLimitTier")})
 
@@ -2254,6 +2651,19 @@ def live_identity(prov: str, strict: bool = False) -> tuple[dict | None, dict | 
             return None, None, T("This is an API-key login. Only ChatGPT subscription auth is supported.",
                                  "APIキー方式のログインです。ChatGPT サブスク認証のみ対象です。")
         return auth, codex_identity(auth), None
+    if prov == "antigravity":
+        if not use_keychain():
+            return None, None, T("Antigravity accounts are only supported on macOS for now.",
+                                 "Antigravity のアカウントは今のところ macOS のみ対応です。")
+        cred = agy_live_auth()
+        if not agy_refresh_token(cred):
+            return None, None, T("Not signed in to agy. Start `agy` and sign in first.",
+                                 "agy にログインしていません。先に `agy` を起動してログインしてください。")
+        ident = agy_identity(cred)
+        if ident["email"] == "unknown":
+            return None, None, T("could not tell which Google account agy is signed in to",
+                                 "agy がどの Google アカウントでログインしているか分かりません")
+        return cred, ident, None
     oauth = current_oauth()
     if not oauth:
         return None, None, T("No account is currently signed in. Run `claude auth login` first.",
@@ -2378,16 +2788,35 @@ def isolated_login(prov: str) -> tuple[dict | None, dict | None, str | None]:
                 except OSError:
                     pass
             argv = [find_codex_bin(), "login"]
+        elif prov == "antigravity":
+            # agy は保存先を変える環境変数を持たない。SSH 接続中と判断するとキーチェーンを
+            # 使わず HOME 配下のファイルに保存するので、使い捨て HOME と組み合わせて隔離する。
+            if not use_keychain():
+                return None, None, T("Antigravity accounts are only supported on macOS for now.",
+                                     "Antigravity のアカウントは今のところ macOS のみ対応です。")
+            env["HOME"] = home
+            env["SSH_CONNECTION"] = "127.0.0.1 0 127.0.0.1 22"
+            env["SSH_CLIENT"] = "127.0.0.1 0 22"
+            try:
+                env["SSH_TTY"] = os.ttyname(sys.stdin.fileno())
+            except OSError:
+                env["SSH_TTY"] = "/dev/tty"
+            argv = [find_agy_bin()]
+            print(T("  Sign in from the agy screen, then quit agy (/exit or Ctrl-C) to finish.",
+                    "  agy の画面でログインし、終わったら agy を終了してください（/exit か Ctrl-C）。"))
         else:
             env["CLAUDE_CONFIG_DIR"] = home
             argv = [find_claude_bin(), "auth", "login"]
             services_before = claude_keychain_services()
-        print(T(f"→ running `{os.path.basename(argv[0])} {' '.join(argv[1:])}` in a throwaway profile; the active account is not touched",
+        print(T(f"→ running `{' '.join([os.path.basename(argv[0])] + argv[1:])}` in a throwaway profile; the active account is not touched",
                 f"→ 使い捨てのプロファイルで `{os.path.basename(argv[0])} {' '.join(argv[1:])}` を実行します（使用中の認証には触れません）"))
         try:
-            r = subprocess.run(argv, env=env)
+            r = subprocess.run(argv, env=env, cwd=home if prov == "antigravity" else None)
         except OSError as e:
             return None, None, str(e)
+        if prov == "antigravity":
+            # agy は Ctrl-C で終えると 0 以外を返すことがある。終了コードではなく結果で判断する
+            return collect_isolated_agy(home)
         if r.returncode != 0:
             return None, None, T(f"login exited with {r.returncode}", f"ログインが終了コード {r.returncode} で終わりました")
         return (collect_isolated_codex(home) if prov == "codex"
@@ -2491,7 +2920,7 @@ def cmd_remove(args) -> int:
         return 1
     slug = acct["slug"]
     save_accounts([a for a in accounts() if a["slug"] != slug])
-    kc_delete(CODEX_MAG_SERVICE if provider_of(acct) == "codex" else MAG_SERVICE, slug)
+    kc_delete({"codex": CODEX_MAG_SERVICE, "antigravity": AGY_MAG_SERVICE}.get(provider_of(acct), MAG_SERVICE), slug)
     print(T(f"✓ removed: {describe(acct)}", f"✓ 削除: {describe(acct)}"))
     return 0
 
@@ -2563,6 +2992,11 @@ def cmd_main(args) -> int:
         print(f"✗ {err}", file=sys.stderr)
         return 1
     prov = provider_of(acct)
+    if prov == "antigravity":
+        print(T("✗ a main account is not supported for Antigravity yet (switching replaces the agy sign-in)",
+                "✗ Antigravity はメインアカウントにまだ対応していません（切り替えは agy のログインを入れ替えます）"),
+              file=sys.stderr)
+        return 1
     set_main(acct["slug"], prov)
     print(T(f"★ main {prov} account: {describe(acct)}", f"★ {prov} のメインアカウント: {describe(acct)}"))
     if not IS_WINDOWS:
@@ -2763,6 +3197,14 @@ def relay_turn_off(*, operation: str = "mag relay off") -> int:
     return 0
 
 
+def display_width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in text or "")
+
+
+def pad_display(text: str, width: int) -> str:
+    return text + " " * max(0, width - display_width(text))
+
+
 def bar(pct) -> str:
     if pct is None:
         return "－－－－－－－－－－   ?"
@@ -2780,7 +3222,7 @@ def cmd_status(args) -> int:
               "アカウントが未登録です。`mag add` で登録してください。"))
         return 1
     rc = 0
-    for prov, title in (("claude", "Claude Code"), ("codex", "Codex / ChatGPT")):
+    for prov, title in (("claude", "Claude Code"), ("codex", "Codex / ChatGPT"), ("antigravity", "Antigravity")):
         accs = accounts_of(prov)
         if not accs:
             continue
@@ -2808,11 +3250,12 @@ def cmd_status(args) -> int:
 
 def _print_magazine(accs: list, prov: str, args) -> int:
     cur = get_current(prov)
+    agy_live = agy_sync_live() if prov == "antigravity" and not args.quick else None
     for a in accs:
         slug = a["slug"]
         mark = "▶" if slug == cur else " "
         line = f"{mark} {display(a)}{main_mark(slug)}  \033[2m{a.get('email') or ''}\033[0m"
-        if args.quick or prov == "codex":
+        if args.quick or prov in ("codex", "antigravity"):
             left = cooldown_left(slug)
             extra = a.get("plan")
             suffix = (f"   ⏳ {fmt_when(state()['cooldowns'][slug]['until'])}" if left
@@ -2829,6 +3272,16 @@ def _print_magazine(accs: list, prov: str, args) -> int:
                     print(f"    {w['label']:<10}{bar(w['pct'])}   reset {fmt_usage_reset(w, usage)}")
                 if usage.get("reached"):
                     print(T(f"    ⛔ limit reached: {usage['reached']}", f"    ⛔ 上限到達: {usage['reached']}"))
+                print_usage_timestamp(usage, indent="    ")
+            if prov == "antigravity" and not args.quick:
+                if not agy_stored_auth(slug):
+                    print(T("    ✗ no stored credential in keychain", "    ✗ Keychain に認証情報がありません"))
+                usage = agy_usage_snapshot(slug, live_slug=agy_live)
+                if usage["note"]:
+                    print(f"    {usage['note']}")
+                width = max([display_width(w["label"]) for w in usage["windows"]] + [10]) + 2
+                for w in usage["windows"]:
+                    print(f"    {pad_display(w['label'], width)}{bar(w['pct'])}   reset {fmt_usage_reset(w, usage)}")
                 print_usage_timestamp(usage, indent="    ")
             continue
         p = probe(slug)
@@ -3002,6 +3455,16 @@ def collect_limits(parallel_fetch: bool = True, args_ns=None) -> list:
                "cooldown": cooldown_left(slug)}
         row.update(codex_usage_snapshot(slug, refresh=getattr(args_ns, "refresh", False)))
         rows.append(row)
+
+    agy_accs = accounts_of("antigravity")
+    agy_live = agy_sync_live() if agy_accs else None
+    for a in agy_accs:
+        slug = a["slug"]
+        row = {"provider": "antigravity", "slug": slug, "label": a.get("label", slug),
+               "current": agy_live == slug if agy_live else get_current("antigravity") == slug,
+               "main": False, "windows": [], "note": None, "cooldown": cooldown_left(slug)}
+        row.update(agy_usage_snapshot(slug, refresh=getattr(args_ns, "refresh", False), live_slug=agy_live))
+        rows.append(row)
     return rows
 
 
@@ -3016,12 +3479,13 @@ def cmd_limits(args) -> int:
         print(json.dumps(rows, ensure_ascii=False, indent=2, default=float))
         return 0
 
-    titles = {"claude": "🔵 Claude Code", "codex": "🟢 Codex / ChatGPT"}
+    titles = {"claude": "🔵 Claude Code", "codex": "🟢 Codex / ChatGPT", "antigravity": "🟣 Antigravity"}
     worst_overall = 0.0
-    for prov in ("claude", "codex"):
+    for prov in ("claude", "codex", "antigravity"):
         group = [r for r in rows if r["provider"] == prov]
         if not group:
             continue
+        width = max([display_width(w["label"]) for r in group for w in r["windows"]] + [12])
         print(f"\n\033[1m{titles[prov]}\033[0m")
         for r in group:
             mark = "\033[32m▶\033[0m" if r["current"] else " "
@@ -3042,7 +3506,7 @@ def cmd_limits(args) -> int:
                 if r["current"]:
                     worst_overall = max(worst_overall, w["pct"] or 0)
                 dim = "\033[2m" if w.get("scoped") else ""
-                print(f"      {dim}{w['label']:<12}\033[0m {bar(w['pct'])}"
+                print(f"      {dim}{pad_display(w['label'], width)}\033[0m {bar(w['pct'])}"
                       f"   reset {fmt_usage_reset(w, r)}")
             mt = r.get("metered") or {}
             if mt.get("limit_reached"):
@@ -3137,6 +3601,8 @@ def _cmd_load(args) -> int:
         # A fresh `mag login` can renew this same account in the vault while
         # the file still contains the revoked login. Install that newer login.
         already_active = bool(live_id and stored_id and live_id == stored_id and live_at >= stored_at)
+    if prov == "antigravity" and already_active:
+        already_active = agy_sync_live() == acct["slug"]
     if already_active:
         set_current(prov, acct["slug"], manual=True)
         print(T(f"= already active: {describe(acct)}", f"= すでに使用中: {describe(acct)}"))
@@ -4529,6 +4995,8 @@ def relay_rollback(prov: str, operation: str) -> None:
 
 @serialized_relay_change
 def relay_prepare_switch(prov: str, *, operation: str = "account switch") -> bool:
+    if prov not in ("claude", "codex"):
+        return True                       # 中継があるのは Claude Code と Codex だけ
     enabled = relay_enabled if prov == "claude" else codex_relay_enabled
     installed = relay_settings_installed if prov == "claude" else codex_config_installed
     apply = relay_settings_apply if prov == "claude" else codex_config_apply
@@ -5152,6 +5620,7 @@ def cmd_watch(args) -> int:
     log(f"watch start (threshold={th}, interval={interval})")
     mark_watch_alive(started=True)
     last_api = 0.0
+    last_agy = 0.0
     while True:
         try:
             mark_watch_alive()
@@ -5204,6 +5673,11 @@ def cmd_watch(args) -> int:
                                    f"Codex {cw['label']} {cw['pct']:.0f}% → {lbl} に装填"
                                    + ("（共有サーバーへ認証を同期）"
                                       if codex_session_recently_active() else ""))
+
+            # 1.8) Antigravity。agy の /usage は数秒かかるので usage API と同じ間隔で見る
+            if accounts_of("antigravity") and now() - last_agy > args.api_interval:
+                last_agy = now()
+                agy_watch_tick(th)
 
             # 2) usage API（低頻度の裏取り。429 ならその時点で上限確定）
             if not swapped and now() - last_api > args.api_interval:
@@ -5351,14 +5825,15 @@ def cmd_doctor(args) -> int:
             f"現用の認証情報     : {'OK' if cur else '見つからない'}  ({where})"))
     ok &= bool(cur)
     for prov, title in ((("claude", T("Claude accounts", "Claude アカウント")),
-                     ("codex", T("Codex accounts", "Codex アカウント")))):
+                     ("codex", T("Codex accounts", "Codex アカウント")),
+                     ("antigravity", T("Antigravity accounts", "Antigravity アカウント")))):
         accs = accounts_of(prov)
         if not accs:
             continue
         print(T(f"{title:<18} : {len(accs)}", f"{title:<18} : {len(accs)} 個"))
         for a in accs:
-            has = (codex_stored_auth(a["slug"]) if prov == "codex"
-                   else stored_oauth(a["slug"])) is not None
+            has = {"codex": codex_stored_auth, "antigravity": agy_stored_auth}.get(
+                prov, stored_oauth)(a["slug"]) is not None
             mark = "OK" if has else T("credential missing", "認証情報なし")
             print(f"  - {describe(a):<40} {mark}")
             ok &= has
@@ -5697,13 +6172,14 @@ Registering (the alias is what you type from then on):
     a = sub.add_parser("add", help=T("register the account you are signed in to now, under an alias","現在ログイン中のアカウントを alias を付けて登録"))
     a.add_argument("alias", metavar="ALIAS",
                    help=T("short unique name you will type to switch", "切り替え時に打つ短い一意な名前"))
-    a.add_argument("--provider", choices=["claude", "codex"], default="claude",
-                   help=T("use codex to register a ChatGPT (codex CLI) account","codex を指定すると ChatGPT (codex CLI) 側に登録"))
+    a.add_argument("--provider", choices=["claude", "codex", "antigravity"], default="claude",
+                   help=T("codex registers a ChatGPT (codex CLI) account; antigravity an Antigravity CLI (agy) account",
+                          "codex で ChatGPT (codex CLI)、antigravity で Antigravity CLI (agy) 側に登録"))
     a.set_defaults(func=cmd_add)
 
     a = sub.add_parser("login", help=T("sign in to another account without touching the active one, and register it",
                                        "使用中の認証に触れずに別アカウントでログインし、登録する"))
-    a.add_argument("provider", choices=["claude", "codex"])
+    a.add_argument("provider", choices=["claude", "codex", "antigravity"])
     a.add_argument("alias", metavar="ALIAS", help=T("alias for the account (an existing alias for the same provider re-stores that account's credentials)",
                                                     "このアカウントの alias（同じ provider の登録済み alias なら認証の入れ直し）"))
     a.set_defaults(func=cmd_login)
@@ -5748,8 +6224,8 @@ Registering (the alias is what you type from then on):
     a = sub.add_parser("limits", aliases=["l"], help=T("show usage for every account at once","全アカウントの残量を一覧"))
     a.add_argument("--json", action="store_true", help=T("output JSON (for scripts)","JSON で出力（スクリプト用）"))
     a.add_argument("--refresh", action="store_true",
-                   help=T("fetch current usage for all Codex accounts (no inference request)",
-                          "全 Codex アカウントの現在の残量を取得（推論リクエストの消費なし）"))
+                   help=T("fetch current usage for all Codex accounts and the signed-in agy account (no inference request)",
+                          "全 Codex アカウントと agy でログイン中のアカウントの現在の残量を取得（推論リクエストの消費なし）"))
     a.set_defaults(func=cmd_limits)
 
     a = sub.add_parser("load", aliases=["use"], help=T("switch to an account by alias (unique prefix ok)","alias でアカウントに切り替え（一意な先頭文字列で可）"))
@@ -5759,14 +6235,14 @@ Registering (the alias is what you type from then on):
 
     a = sub.add_parser("next", help=T("advance to the next account","次のアカウントに切り替え"))
     a.add_argument("--no-probe", action="store_true")
-    a.add_argument("--provider", choices=["claude", "codex"], default="claude")
+    a.add_argument("--provider", choices=["claude", "codex", "antigravity"], default="claude")
     a.set_defaults(func=cmd_next)
 
     a = sub.add_parser("auto", help=T("switch only if needed (pre-launch hook)","必要なら切り替え（起動前フック）"))
     a.add_argument("--no-probe", action="store_true",
                    help=T("decide from local state only, no network",
                           "ネットワークを使わずローカル状態だけで判断"))
-    a.add_argument("--provider", choices=["claude", "codex"], default="claude")
+    a.add_argument("--provider", choices=["claude", "codex", "antigravity"], default="claude")
     a.add_argument("-v", "--verbose", action="store_true")
     a.set_defaults(func=cmd_auto)
 
