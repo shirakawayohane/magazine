@@ -2015,6 +2015,13 @@ def agy_watch_tick(threshold: float) -> None:
                                      "（起動中の agy は再起動で反映）")
 
 
+def _agy_watch_safe(threshold: float) -> None:
+    try:
+        agy_watch_tick(threshold)
+    except Exception as e:
+        log(f"watch[antigravity] error: {e}")
+
+
 def _agy_find_cred(obj, depth: int = 0) -> dict | None:
     if depth > 6:
         return None
@@ -3214,6 +3221,8 @@ def bar(pct) -> str:
 
 def cmd_status(args) -> int:
     clear_expired_cooldowns()
+    # agy の使用量取得は数秒かかり、現在弾の照合を待つ必要もないので先に始める
+    pre = None if args.quick else UsagePrefetch().start_agy()
     for prov, slug in (reconcile_current() or {}).items():
         print(T(f"(corrected the active {prov} account to {label_of(slug)} to match reality)",
                 f"（{prov} の現在弾を実態に合わせて {label_of(slug)} に修正しました）"))
@@ -3221,6 +3230,9 @@ def cmd_status(args) -> int:
         print(T("No accounts registered. Add one with `mag add`.",
               "アカウントが未登録です。`mag add` で登録してください。"))
         return 1
+    if pre is not None:
+        # 照合が済んでから（どれが使用中か確定してから）Claude / Codex も同時に取りに行く
+        pre.start(providers=("claude", "codex")).wait()
     rc = 0
     for prov, title in (("claude", "Claude Code"), ("codex", "Codex / ChatGPT"), ("antigravity", "Antigravity")):
         accs = accounts_of(prov)
@@ -3241,16 +3253,17 @@ def cmd_status(args) -> int:
                     f" usage from ▶{'' if ok else '   ⚠ relay not listening'}",
                     f"   中継 ON: ログインは {label_of(main_slug('codex'))}（リモート操作など）、利用枠は ▶"
                     f"{'' if ok else '   ⚠ 中継が待ち受けていません'}"))
-        rc |= _print_magazine(accs, prov, args)
+        rc |= _print_magazine(accs, prov, args, pre)
         if prov == "codex":
             print_codex_sync_status()
         print()
     return rc
 
 
-def _print_magazine(accs: list, prov: str, args) -> int:
+def _print_magazine(accs: list, prov: str, args, pre: "UsagePrefetch | None" = None) -> int:
     cur = get_current(prov)
-    agy_live = agy_sync_live() if prov == "antigravity" and not args.quick else None
+    if pre is None and not args.quick:
+        pre = UsagePrefetch().start(providers=(prov,)).wait()
     for a in accs:
         slug = a["slug"]
         mark = "▶" if slug == cur else " "
@@ -3265,7 +3278,7 @@ def _print_magazine(accs: list, prov: str, args) -> int:
                 auth = codex_stored_auth(slug)
                 if not auth:
                     print(T("    ✗ no stored credential in keychain", "    ✗ Keychain に認証情報がありません"))
-                usage = codex_usage_snapshot(slug)
+                usage = pre.codex(slug)
                 if usage["note"]:
                     print(f"    {usage['note']}")
                 for w in usage["windows"]:
@@ -3276,7 +3289,7 @@ def _print_magazine(accs: list, prov: str, args) -> int:
             if prov == "antigravity" and not args.quick:
                 if not agy_stored_auth(slug):
                     print(T("    ✗ no stored credential in keychain", "    ✗ Keychain に認証情報がありません"))
-                usage = agy_usage_snapshot(slug, live_slug=agy_live)
+                usage = pre.agy(slug)
                 if usage["note"]:
                     print(f"    {usage['note']}")
                 width = max([display_width(w["label"]) for w in usage["windows"]] + [10]) + 2
@@ -3284,7 +3297,7 @@ def _print_magazine(accs: list, prov: str, args) -> int:
                     print(f"    {pad_display(w['label'], width)}{bar(w['pct'])}   reset {fmt_usage_reset(w, usage)}")
                 print_usage_timestamp(usage, indent="    ")
             continue
-        p = probe(slug)
+        p = pre.claude(slug)
         print(line)
         if not p["ok"]:
             print(f"    ? {p['error']}")
@@ -3400,29 +3413,111 @@ def is_five_hour_window(w: dict) -> bool:
     return w.get("kind") == "five_hour" or w.get("label") in ("5-hour", "5時間")
 
 
+USAGE_FETCH_DEADLINE = AGY_USAGE_TIMEOUT + 15.0   # 一番遅い agy でも間に合う長さ
+
+
+class UsagePrefetch:
+    """全アカウントの残量を、provider をまたいで同時に取りに行く。
+
+    1 件ずつ順に取ると、アカウントが増えるほど表示が遅くなる（Claude は 1 件
+    0.3 秒前後、agy は起動に数秒）。全部を別々のスレッドで同時に始め、表示する
+    ときに結果を待つ。agy はほかの処理（現在弾の照合など）に依存しないので、
+    `start_agy()` で一番先に始めておける。
+    """
+
+    def __init__(self, refresh: bool = False):
+        self.refresh = refresh
+        self.results = {}
+        self.threads = []
+        self.agy_started = False
+
+    def _spawn(self, key, fn) -> None:
+        def run():
+            try:
+                self.results[key] = fn()
+            except Exception as e:      # 1 件の失敗で一覧全体を止めない
+                self.results[key] = {"_error": str(e)[:80]}
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        self.threads.append(t)
+
+    def start_agy(self) -> "UsagePrefetch":
+        if self.agy_started or not accounts_of("antigravity"):
+            return self
+        self.agy_started = True
+
+        def agy_all():
+            live = agy_sync_live()
+            # 実測するのはログイン中の 1 件だけ（他は記録を読むだけなので一瞬）
+            return {"live": live, "rows": {a["slug"]: agy_usage_snapshot(a["slug"], refresh=self.refresh, live_slug=live)
+                                           for a in accounts_of("antigravity")}}
+        self._spawn("antigravity", agy_all)
+        return self
+
+    def start(self, providers=("claude", "codex", "antigravity")) -> "UsagePrefetch":
+        if "antigravity" in providers:
+            self.start_agy()
+        if "claude" in providers:
+            for a in accounts_of("claude"):
+                self._spawn(("claude", a["slug"]), lambda s=a["slug"]: probe(s))
+        if "codex" in providers:
+            for a in accounts_of("codex"):
+                self._spawn(("codex", a["slug"]),
+                            lambda s=a["slug"]: codex_usage_snapshot(s, refresh=self.refresh))
+        return self
+
+    def wait(self) -> "UsagePrefetch":
+        deadline = now() + USAGE_FETCH_DEADLINE
+        for t in self.threads:
+            t.join(timeout=max(0.0, deadline - now()))
+        return self
+
+    def claude(self, slug: str) -> dict:
+        p = self.results.get(("claude", slug))
+        if not p or "_error" in p:
+            err = (p or {}).get("_error") or T("usage lookup timed out", "残量の取得が時間切れ")
+            return {"slug": slug, "ok": False, "five_hour": None, "seven_day": None, "scoped": [],
+                    "error": err, "info_unavailable": True}
+        return p
+
+    def codex(self, slug: str) -> dict:
+        row = self.results.get(("codex", slug))
+        if not row or "_error" in row:
+            return {"windows": [], "note": (row or {}).get("_error")
+                    or T("usage lookup timed out", "残量の取得が時間切れ")}
+        return row
+
+    def agy_live(self) -> str | None:
+        return (self.results.get("antigravity") or {}).get("live")
+
+    def agy(self, slug: str) -> dict:
+        got = self.results.get("antigravity") or {}
+        row = (got.get("rows") or {}).get(slug)
+        if not row:
+            return {"windows": [], "note": got.get("_error") or T("usage lookup timed out", "残量の取得が時間切れ")}
+        return row
+
+
 def collect_limits(parallel_fetch: bool = True, args_ns=None) -> list:
     """全アカウントの残量を集めて、表示用の行に整える。"""
     rows = []
     claude_accs = accounts_of("claude")
-
-    results = {}
-    if claude_accs:
-        if parallel_fetch:
-            import threading
-            threads = []
-            for a in claude_accs:
-                t = threading.Thread(target=lambda s=a["slug"]: results.__setitem__(s, probe(s)))
-                t.start()
-                threads.append(t)
-            for t in threads:
-                t.join(timeout=25)
-        else:
-            for a in claude_accs:
-                results[a["slug"]] = probe(a["slug"])
+    pre = UsagePrefetch(refresh=getattr(args_ns, "refresh", False))
+    if parallel_fetch:
+        pre.start().wait()
+    else:
+        pre.results = {("claude", a["slug"]): probe(a["slug"]) for a in claude_accs}
+        pre.results.update({("codex", a["slug"]): codex_usage_snapshot(a["slug"], refresh=pre.refresh)
+                            for a in accounts_of("codex")})
+        if accounts_of("antigravity"):
+            live = agy_sync_live()
+            pre.results["antigravity"] = {"live": live, "rows": {
+                a["slug"]: agy_usage_snapshot(a["slug"], refresh=pre.refresh, live_slug=live)
+                for a in accounts_of("antigravity")}}
 
     for a in claude_accs:
         slug = a["slug"]
-        p = results.get(slug) or {}
+        p = pre.claude(slug)
         row = {"provider": "claude", "slug": slug, "label": a.get("label", slug),
                "current": get_current("claude") == slug, "main": bool(a.get("main")),
                "windows": [], "note": None,
@@ -3453,17 +3548,16 @@ def collect_limits(parallel_fetch: bool = True, args_ns=None) -> list:
         row = {"provider": "codex", "slug": slug, "label": a.get("label", slug),
                "current": is_cur, "main": bool(a.get("main")), "windows": [], "note": None,
                "cooldown": cooldown_left(slug)}
-        row.update(codex_usage_snapshot(slug, refresh=getattr(args_ns, "refresh", False)))
+        row.update(pre.codex(slug))
         rows.append(row)
 
-    agy_accs = accounts_of("antigravity")
-    agy_live = agy_sync_live() if agy_accs else None
-    for a in agy_accs:
+    agy_live = pre.agy_live()
+    for a in accounts_of("antigravity"):
         slug = a["slug"]
         row = {"provider": "antigravity", "slug": slug, "label": a.get("label", slug),
                "current": agy_live == slug if agy_live else get_current("antigravity") == slug,
                "main": False, "windows": [], "note": None, "cooldown": cooldown_left(slug)}
-        row.update(agy_usage_snapshot(slug, refresh=getattr(args_ns, "refresh", False), live_slug=agy_live))
+        row.update(pre.agy(slug))
         rows.append(row)
     return rows
 
@@ -5621,6 +5715,7 @@ def cmd_watch(args) -> int:
     mark_watch_alive(started=True)
     last_api = 0.0
     last_agy = 0.0
+    agy_thread = None
     while True:
         try:
             mark_watch_alive()
@@ -5674,10 +5769,13 @@ def cmd_watch(args) -> int:
                                    + ("（共有サーバーへ認証を同期）"
                                       if codex_session_recently_active() else ""))
 
-            # 1.8) Antigravity。agy の /usage は数秒かかるので usage API と同じ間隔で見る
-            if accounts_of("antigravity") and now() - last_agy > args.api_interval:
+            # 1.8) Antigravity。agy の /usage は数秒かかるので usage API と同じ間隔で、
+            #      監視ループを止めないよう別スレッドで見る（前回が終わっていなければ待つ）
+            if (accounts_of("antigravity") and now() - last_agy > args.api_interval
+                    and not (agy_thread and agy_thread.is_alive())):
                 last_agy = now()
-                agy_watch_tick(th)
+                agy_thread = threading.Thread(target=_agy_watch_safe, args=(th,), daemon=True)
+                agy_thread.start()
 
             # 2) usage API（低頻度の裏取り。429 ならその時点で上限確定）
             if not swapped and now() - last_api > args.api_interval:
