@@ -5989,6 +5989,12 @@ def http_parse_head(head: bytes) -> tuple[str, str, dict, list]:
     return parts[0], (parts[1] if len(parts) > 1 else ""), hdr, lines
 
 
+# 上流へ送る前に落とすヘッダー（名前の先頭一致）。自分用の x-magazine-* に加えて、
+# 手前のリバースプロキシ（Cloudflare Tunnel など）が足すもの。cf-* や cdn-loop が残ると、
+# 同じく Cloudflare の後ろにいる上流（chatgpt.com）がループと見なして 403 を返す。
+SERVER_DROP_HEADERS = ("x-magazine-", "cf-", "cdn-loop", "x-forwarded-", "x-real-ip", "true-client-ip")
+
+
 def http_rewrite_head(first: str, lines: list, replace: dict, drop: tuple = ()) -> bytes:
     """頭を組み直す。replace は {小文字のヘッダー名: 行全体}。
 
@@ -6819,7 +6825,7 @@ class MagServer(RelayServer):
                 return
             tried.append(pick["slug"])
             head = http_rewrite_head(f"{method} {target} HTTP/1.1", lines, self._swap(prov, pick, len(body)),
-                                     drop=("x-magazine-",))
+                                     drop=SERVER_DROP_HEADERS)
             try:
                 sock, rhead, status, rhdr, rbuf = http_exchange(
                     ups, prov, lambda: server_connect_upstream(prov), head, body)
@@ -6869,7 +6875,7 @@ class MagServer(RelayServer):
                 try:
                     up = server_connect_upstream("codex")
                     up.sendall(http_rewrite_head(f"{method} {target} HTTP/1.1", lines,
-                                                 self._swap("codex", pick, None), drop=("x-magazine-",)))
+                                                 self._swap("codex", pick, None), drop=SERVER_DROP_HEADERS))
                     rhead, status, rhdr, rbuf = http_read_response(up)
                 except (OSError, EOFError, ValueError):
                     http_reply(client, 503, {"error": "upstream unreachable"},

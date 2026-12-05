@@ -123,10 +123,10 @@ class ServerBase(Base):
         self.port = srv.sock.getsockname()[1]
         return srv
 
-    def post(self, model="claude-sonnet-5-5", key=KEY, path="/claude/v1/messages?beta=true"):
+    def post(self, model="claude-sonnet-5-5", key=KEY, path="/claude/v1/messages?beta=true", extra=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         self.addCleanup(conn.close)
-        headers = {"Content-Type": "application/json", "anthropic-beta": "oauth-2025-04-20"}
+        headers = {"Content-Type": "application/json", "anthropic-beta": "oauth-2025-04-20", **(extra or {})}
         if key:
             headers["Authorization"] = f"Bearer {key}"
         conn.request("POST", path, json.dumps({"model": model, "messages": []}), headers)
@@ -234,6 +234,17 @@ class Proxy(ServerBase):
         self.assertEqual(sent["target"], "/v1/messages?beta=true")
         self.assertEqual(sent["hdr"]["anthropic-beta"], "oauth-2025-04-20")
         self.assertEqual(json.loads(sent["body"])["model"], "claude-sonnet-5-5")
+
+    def test_headers_added_by_a_reverse_proxy_in_front_are_not_sent_upstream(self):
+        # A Cloudflare tunnel in front adds these; an upstream that is itself behind Cloudflare answers 403 to them.
+        self.serve(self.orchestrator(a=usage(10, 5)))
+        res, _ = self.post(extra={"CF-Connecting-IP": "203.0.113.9", "CF-Ray": "abc-NRT", "CDN-Loop": "cloudflare",
+                                  "X-Forwarded-For": "203.0.113.9", "X-Forwarded-Proto": "https",
+                                  "X-Stainless-Lang": "js"})
+        self.assertEqual(res.status, 200)
+        sent = self.upstream.requests[0]["hdr"]
+        self.assertEqual([k for k in sent if k.startswith(("cf-", "cdn-loop", "x-forwarded-"))], [])
+        self.assertEqual(sent["x-stainless-lang"], "js")
 
     def test_a_wrong_key_is_refused_before_anything_is_sent(self):
         self.serve(self.orchestrator(a=usage(10, 5)))
