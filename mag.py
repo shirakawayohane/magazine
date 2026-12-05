@@ -2383,6 +2383,114 @@ def clear_expired_cooldowns() -> None:
             s["cooldowns"] = live
 
 
+# ── 長期トークン（`claude setup-token` で発行する 1 年もののトークン） ──
+# ブラウザでのログインは、ログインした時点で決まる終了日（約 1 か月）を過ぎると更新できなくなる。
+# 長期トークンは更新用トークンを持たず、そのかわり 1 年使える。会話（user:inference）専用で、
+# 使用量 API（user:profile が要る）は読めないので、残量は会話の応答ヘッダーで読む。
+LONG_TOKEN_DAYS = 365
+LONG_TOKEN_RE = re.compile(r"sk-ant-oat01-[A-Za-z0-9_-]{20,}")
+LONG_PROBE_EVERY = 1800.0       # 会話が無い間、残量を確かめに 1 トークンだけ送る間隔
+LONG_PROBE_MODEL = "claude-haiku-4-5"
+MESSAGES_URL = "https://api.anthropic.com/v1/messages?beta=true"
+
+
+def is_long_lived(oauth: dict | None) -> bool:
+    return bool(oauth) and bool(oauth.get("longLived"))
+
+
+def long_token_oauth(token: str) -> dict:
+    t = now()
+    return {"accessToken": token, "expiresAt": int((t + LONG_TOKEN_DAYS * 86400) * 1000),
+            "scopes": ["user:inference"], "longLived": True, "issuedAt": int(t * 1000)}
+
+
+def inference_probe(token: str, timeout: float = 30.0) -> tuple[int, dict]:
+    """1 トークンだけの会話を送り、(HTTP status, 小文字のヘッダー) を返す。届かなければ OSError。"""
+    body = {"model": LONG_PROBE_MODEL, "max_tokens": 1,
+            "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+            "messages": [{"role": "user", "content": "OK"}]}
+    req = urllib.request.Request(MESSAGES_URL, data=json.dumps(body).encode(), method="POST", headers={
+        "Authorization": f"Bearer {token}", "anthropic-version": "2023-06-01",
+        "anthropic-beta": "oauth-2025-04-20", "Content-Type": "application/json", "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            res.read()
+            return res.status, {k.lower(): v for k, v in res.headers.items()}
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}
+
+
+def usage_from_headers(hdr: dict) -> dict | None:
+    """会話の応答ヘッダーを、usage_summary と同じ形の残量に直す。読めなければ None。"""
+    wins = Orchestrator._windows(hdr)
+    out = {"five_hour": None, "seven_day": None, "scoped": []}
+    for name, key in (("5h", "five_hour"), ("7d", "seven_day")):
+        d = wins.get(name) or {}
+        if "utilization" in d or "reset" in d:
+            pct = d.get("utilization")
+            out[key] = {"pct": round(pct * 100.0, 2) if pct is not None else None, "resets_at": d.get("reset")}
+    if out["five_hour"] is None and out["seven_day"] is None:
+        return None
+    over = (hdr.get(ORCH_RL_PREFIX + "overage-status") or "").lower()
+    out["metered"] = {"enabled": (over != "rejected") if over else None,
+                      "reason": hdr.get(ORCH_RL_PREFIX + "overage-disabled-reason")}
+    return out
+
+
+def probe_long(slug: str, oauth: dict, res: dict) -> dict:
+    """長期トークンのアカウントの残量。1 トークン送って応答ヘッダーで読む。
+
+    サーバーがクライアントの代わりに実行しているコマンド（`mag status` など）では、
+    サーバー本体が最近読んだ値を使い、表示のたびに送らない。
+    """
+    if (oauth.get("expiresAt") or 0) / 1000.0 <= now():
+        res["error"] = T("long-lived token expired — issue a new one with `claude setup-token`",
+                         "長期トークンの期限切れ — `claude setup-token` で発行し直してください")
+        res["dead"] = True
+        return res
+    saved = (read_json(ORCH_USAGE_PATH, {}) or {}).get(slug) if os.environ.get("MAGAZINE_SERVER_EXEC") else None
+    if (isinstance(saved, dict) and saved.get("ok")
+            and now() - max(saved.get("ts") or 0, saved.get("seen") or 0) < LONG_PROBE_EVERY):
+        res.update({"ok": True, "five_hour": saved.get("five_hour"), "seven_day": saved.get("seven_day"),
+                    "scoped": saved.get("scoped") or [], "metered": saved.get("metered") or {}})
+        return res
+    try:
+        status, hdr = inference_probe(oauth["accessToken"])
+    except (urllib.error.URLError, OSError):
+        res.update({"error": T("network unreachable", "ネットワーク到達不可"), "info_unavailable": True, "offline": True})
+        return res
+    if status == 401:
+        res["error"] = T("long-lived token refused (revoked?)", "長期トークンが拒否されました（取り消された可能性）")
+        res["dead"] = True
+        return res
+    u = usage_from_headers(hdr)
+    if not u:
+        res.update({"error": f"HTTP {status}", "info_unavailable": True})
+        return res
+    res.update({"ok": True, **u})
+    return res
+
+
+def long_token_matches(token_usage: dict, known: dict | None) -> tuple[bool | None, str]:
+    """トークンの残量と、登録済みアカウントの残量を突き合わせる。(一致?, 説明)。比べられなければ None。
+
+    長期トークンからはメールアドレスを読めない（プロフィール API の権限が無い）。
+    代わりに、週次の枠の更新時刻と使用率がアカウントごとに違うことを使って本人か確かめる。
+    """
+    a, b = (token_usage or {}).get("seven_day") or {}, ((known or {}).get("seven_day") or {})
+    ra, rb = a.get("resets_at"), b.get("resets_at")
+    if not ra or not rb:
+        return None, ""
+    if abs(ra - rb) > 3600:
+        return False, T(f"weekly reset differs: token {fmt_when(ra)}, account {fmt_when(rb)}",
+                        f"週次の更新時刻が違います: トークン {fmt_when(ra)}、アカウント {fmt_when(rb)}")
+    pa, pb = a.get("pct"), b.get("pct")
+    if pa is not None and pb is not None and abs(pa - pb) > 5:
+        return False, T(f"weekly usage differs: token {pa:.0f}%, account {pb:.0f}%",
+                        f"週次の使用率が違います: トークン {pa:.0f}%、アカウント {pb:.0f}%")
+    return True, ""
+
+
 def probe(slug: str, quiet: bool = True) -> dict:
     """1 アカウントの残量を取得する（情報取得のみ。ここでは cooldown を張らない）。
 
@@ -2403,6 +2511,8 @@ def probe(slug: str, quiet: bool = True) -> dict:
     if not oauth:
         res["error"] = T("no stored credential in keychain", "Keychain に認証情報がありません")
         return res
+    if is_long_lived(oauth):
+        return probe_long(slug, oauth, res)
     try:
         oauth = ensure_fresh(slug, oauth)
         exp = oauth.get("expiresAt")
@@ -2895,6 +3005,8 @@ def isolated_login(prov: str) -> tuple[dict | None, dict | None, str | None]:
 def cmd_login(args) -> int:
     """使用中の認証に触れずに別アカウントでログインし、alias を付けて登録する。"""
     prov, alias = args.provider, args.alias.strip()
+    if getattr(args, "token", False):
+        return login_long_token(prov, alias)
     rem = remote_conf()
     if rem:
         # 登録先はサーバー。ブラウザでのログインだけをこの PC で行い、結果をサーバーへ渡す。
@@ -2910,6 +3022,101 @@ def cmd_login(args) -> int:
         return remote_cli(["_register"], stdin=json.dumps(
             {"provider": prov, "alias": alias, "cred": cred, "ident": ident}))
     return login_register(prov, alias, cred, ident)
+
+
+def login_long_token(prov: str, alias: str) -> int:
+    """`claude setup-token` で発行した長期トークンを、登録済みのアカウントに付ける。"""
+    if prov != "claude":
+        print(T("✗ long-lived tokens exist only for Claude", "✗ 長期トークンは Claude だけです"), file=sys.stderr)
+        return 1
+    if sys.stdin.isatty():
+        import getpass
+        print(T("Paste the token printed by `claude setup-token` (run it while claude.ai in the browser is signed in as this account).",
+                "`claude setup-token` が表示したトークンを貼り付けてください（ブラウザの claude.ai をこのアカウントでログインした状態で発行したもの）。"))
+        token = getpass.getpass(T("long-lived token: ", "長期トークン: "))
+    else:
+        token = sys.stdin.read()
+    token = (token or "").strip()
+    if not LONG_TOKEN_RE.fullmatch(token):
+        print(T("✗ that does not look like a token from `claude setup-token` (sk-ant-oat01-…)",
+                "✗ `claude setup-token` のトークン（sk-ant-oat01-…）ではないようです"), file=sys.stderr)
+        return 1
+    req = {"provider": prov, "alias": alias, "long_lived": True, "cred": long_token_oauth(token)}
+    if remote_conf():
+        return remote_cli(["_register"], stdin=json.dumps(req))
+    return long_token_register(alias, req["cred"])
+
+
+def long_token_register(alias: str, oauth: dict) -> int:
+    """（サーバーまたは単独の PC で）長期トークンを確かめて、そのアカウントの認証として保管する。"""
+    acct, err = resolve_account(alias)
+    if not acct or provider_of(acct) != "claude":
+        print(f"✗ {err or T(f'{alias} is not a Claude account', f'{alias} は Claude のアカウントではありません')}"
+              + T(" — a long-lived token is attached to a registered Claude account (see `mag list`)",
+                  " — 長期トークンは登録済みの Claude アカウントに付けます（名前は `mag list` で確認）"), file=sys.stderr)
+        return 1
+    slug, name = acct["slug"], display(acct)
+    try:
+        status, hdr = inference_probe(oauth["accessToken"])
+    except (urllib.error.URLError, OSError) as e:
+        print(T(f"✗ could not reach Anthropic to check the token: {e}", f"✗ トークンを確かめるために Anthropic へ接続できません: {e}"),
+              file=sys.stderr)
+        return 1
+    if status == 401:
+        print(T("✗ Anthropic refused the token", "✗ Anthropic がトークンを受け付けませんでした"), file=sys.stderr)
+        return 1
+    got = usage_from_headers(hdr)
+    if not got:
+        print(T(f"✗ the token could not be checked (HTTP {status})", f"✗ トークンを確かめられませんでした（HTTP {status}）"), file=sys.stderr)
+        return 1
+    old = stored_oauth(slug)
+    known = None
+    if server_enabled():
+        known = (read_json(ORCH_USAGE_PATH, {}) or {}).get(slug)
+    if not (isinstance(known, dict) and known.get("ok")) and old and not is_long_lived(old):
+        p = probe(slug)
+        known = p if p.get("ok") else None
+    same, why = long_token_matches(got, known)
+    if same is False:
+        print(T(f"✗ this token does not seem to belong to {name} ({why}). Check that claude.ai in the browser is signed in as {name} and issue it again.",
+                f"✗ このトークンは {name} のものではないようです（{why}）。ブラウザの claude.ai が {name} でログインしているか確かめて、発行し直してください。"),
+              file=sys.stderr)
+        return 1
+    accs = accounts()
+    entry = next(a for a in accs if a["slug"] == slug)
+    store_oauth(slug, {**oauth, **{k: old[k] for k in ("subscriptionType", "rateLimitTier") if old and old.get(k)}})
+    entry.pop("lent", None)
+    entry.pop("lent_at", None)
+    save_accounts(accs)
+    log(f"login: {slug} を長期トークンに切り替えました")
+    until = datetime.fromtimestamp(oauth["expiresAt"] / 1000).strftime("%Y-%m-%d")
+    print(T(f"✓ {name}: now uses a long-lived token (valid until about {until}; no browser sign-in needed until then)",
+            f"✓ {name}: 長期トークンに切り替えました（{until} ごろまで有効。それまでブラウザでのログインは不要です）"))
+    if same is None:
+        print(T(f"  ⚠ could not confirm the token belongs to {name} (its usage is not known yet). If the usage shown by `mag status` looks wrong, issue the token again.",
+                f"  ⚠ {name} 本人のトークンか確かめられませんでした（残量がまだ読めていないため）。`mag status` の残量がおかしければ発行し直してください。"))
+    return 0
+
+
+def sign_in_note(prov: str, slug: str) -> str:
+    """`mag list` に添える、ログインの期限。近いものだけ目立たせる。"""
+    if prov != "claude":
+        return ""
+    oauth = stored_oauth(slug) or {}
+    if is_long_lived(oauth):
+        until, warn_days, kind = (oauth.get("expiresAt") or 0) / 1000.0, 30, T("long-lived token", "長期トークン")
+    elif oauth.get("refreshTokenExpiresAt"):
+        until, warn_days, kind = oauth["refreshTokenExpiresAt"] / 1000.0, 7, T("sign-in", "ログイン期限")
+    else:
+        return ""
+    days = (until - now()) / 86400.0
+    when = datetime.fromtimestamp(until).strftime("%Y-%m-%d" if days > 60 else "%m/%d")
+    if days > warn_days:
+        return f"  \033[2m{kind} {when}\033[0m"
+    hint = (T(" — issue a new one with `claude setup-token`", " — `claude setup-token` で発行し直してください") if is_long_lived(oauth)
+            else T(" — switch to a long-lived token: `mag login claude NAME --token`",
+                   " — 長期トークンに切り替え: `mag login claude 名前 --token`"))
+    return f"  \033[33m⚠ {kind} {when}（{T('in', 'あと')} {max(0, int(days))} {T('days', '日')}）{hint}\033[0m"
 
 
 def login_precheck(prov: str, alias: str) -> int:
@@ -3396,7 +3603,8 @@ def _print_magazine(accs: list, prov: str, args, pre: "UsagePrefetch | None" = N
     for a in accs:
         slug = a["slug"]
         mark = "▶" if slug == cur else " "
-        line = f"{mark} {display(a)}{main_mark(slug)}{paying_tags(prov, slug)}  \033[2m{a.get('email') or ''}\033[0m"
+        line = (f"{mark} {display(a)}{main_mark(slug)}{paying_tags(prov, slug)}  \033[2m{a.get('email') or ''}\033[0m"
+                + sign_in_note(prov, slug))
         if args.quick or prov in ("codex", "antigravity"):
             left = cooldown_left(slug)
             extra = a.get("plan")
@@ -6569,6 +6777,11 @@ class Orchestrator:
     # ── 残量の取り直し（Claude の usage API） ──
     def refresh(self, slug: str) -> None:
         self._asked[slug] = now()
+        if is_long_lived(stored_oauth(slug)):
+            # 長期トークンは使用量 API を読めず、1 トークン送って測る。会話の応答で最近読めていれば送らない
+            u = self._usage.get(slug) or {}
+            if u.get("ok") and now() - max(u.get("ts") or 0, u.get("seen") or 0) < LONG_PROBE_EVERY:
+                return
         try:
             p = probe(slug)
         except Exception as e:
@@ -7450,6 +7663,12 @@ def cmd_register_stdin() -> int:
     if req.get("check"):
         return login_precheck(prov, alias)
     cred, ident = req.get("cred"), req.get("ident")
+    if req.get("long_lived"):
+        if (prov != "claude" or not isinstance(cred, dict) or not isinstance(cred.get("accessToken"), str)
+                or not LONG_TOKEN_RE.fullmatch(cred["accessToken"])):
+            print("✗ malformed registration request", file=sys.stderr)
+            return 2
+        return long_token_register(alias, long_token_oauth(cred["accessToken"]))
     if req.get("unlend"):
         return lend_withdraw(prov, ident if isinstance(ident, dict) else {})
     if req.get("lent"):
@@ -8482,6 +8701,9 @@ Registering (the alias is what you type from then on):
     a.add_argument("provider", choices=["claude", "codex", "antigravity"])
     a.add_argument("alias", metavar="ALIAS", help=T("alias for the account (an existing alias for the same provider re-stores that account's credentials)",
                                                     "このアカウントの alias（同じ provider の登録済み alias なら認証の入れ直し）"))
+    a.add_argument("--token", action="store_true",
+                   help=T("Claude only: attach a long-lived token from `claude setup-token` (read from the prompt or stdin) to a registered account; it lasts a year instead of about a month",
+                          "Claude のみ: `claude setup-token` で発行した長期トークン（入力欄か標準入力から読む）を登録済みのアカウントに付ける。約 1 か月ではなく 1 年もつ"))
     a.set_defaults(func=cmd_login)
 
     a = sub.add_parser("update", help=T("re-store a registered account's credentials from the current sign-in",

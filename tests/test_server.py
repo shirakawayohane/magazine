@@ -807,3 +807,87 @@ class Modes(ServerBase):
         self.assertEqual(status, 200)
         self.assertEqual(srv.agy({"action": "credential", "model": "gemini 4 neon"})[0], 404)
         self.assertEqual(srv.agy({"action": "usage", "slug": "a", "windows": []})[0], 400)
+
+
+LONG = "sk-ant-oat01-" + "x" * 80
+
+
+def long_headers(pct, reset):
+    return {"anthropic-ratelimit-unified-7d-utilization": str(pct / 100.0),
+            "anthropic-ratelimit-unified-7d-reset": f"{reset:.0f}",
+            "anthropic-ratelimit-unified-7d-status": "allowed",
+            "anthropic-ratelimit-unified-overage-status": "rejected"}
+
+
+class LongLivedToken(ServerBase):
+    """A token from `claude setup-token`: a year long, no refresh, usage read from conversation headers."""
+
+    def register(self, alias, token=LONG, headers=None, status=200):
+        self.patch("inference_probe", lambda tok, timeout=30.0: (status, headers or {}))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = mag.long_token_register(alias, mag.long_token_oauth(token))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_the_token_replaces_the_accounts_sign_in_and_ends_lending(self):
+        reset = time.time() + 3 * DAY
+        write = {}
+        self.patch("store_oauth", lambda slug, o: write.update({slug: o}))
+        accs = mag.accounts()
+        accs[0]["lent"] = "laptop"
+        mag.save_accounts(accs)
+        mag.write_json(mag.ORCH_USAGE_PATH, {"a": {**usage(24, 3), "seven_day": {"pct": 24, "resets_at": reset}}})
+        rc, out, err = self.register("a", headers=long_headers(25, reset))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("a:", out)
+        self.assertTrue(write["a"]["longLived"])
+        self.assertNotIn("refreshToken", write["a"])
+        self.assertGreater(write["a"]["expiresAt"] / 1000, time.time() + 360 * DAY)
+        self.assertNotIn("lent", mag.find_account("a"))
+
+    def test_a_token_from_another_account_is_refused(self):
+        mag.write_json(mag.ORCH_USAGE_PATH, {"a": usage(24, 3)})
+        self.patch("store_oauth", lambda slug, o: self.fail("must not store"))
+        rc, _out, err = self.register("a", headers=long_headers(80, time.time() + 6 * DAY))
+        self.assertEqual(rc, 1)
+        self.assertIn("a", err)
+
+    def test_a_refused_token_or_unknown_account_is_not_stored(self):
+        self.patch("store_oauth", lambda slug, o: self.fail("must not store"))
+        self.assertEqual(self.register("a", status=401)[0], 1)
+        self.assertEqual(self.register("nobody", headers=long_headers(1, time.time() + DAY))[0], 1)
+
+    def test_usage_is_read_from_a_one_token_conversation(self):
+        reset = time.time() + 2 * DAY
+        self.patch("stored_oauth", lambda slug: mag.long_token_oauth(LONG))
+        self.patch("inference_probe", lambda tok, timeout=30.0: (200, long_headers(40, reset)))
+        real = mag.probe_long("a", mag.long_token_oauth(LONG), {"ok": False})
+        self.assertTrue(real["ok"])
+        self.assertEqual(real["seven_day"]["pct"], 40.0)
+        self.assertAlmostEqual(real["seven_day"]["resets_at"], reset, delta=1)
+        self.assertFalse(real["metered"]["enabled"])
+
+    def test_a_revoked_or_expired_token_marks_the_account_dead(self):
+        self.patch("inference_probe", lambda tok, timeout=30.0: (401, {}))
+        self.assertTrue(mag.probe_long("a", mag.long_token_oauth(LONG), {})["dead"])
+        old = {**mag.long_token_oauth(LONG), "expiresAt": (time.time() - 1) * 1000}
+        self.assertTrue(mag.probe_long("a", old, {})["dead"])
+
+    def test_the_server_does_not_spend_a_request_while_conversations_keep_the_reading_fresh(self):
+        self.patch("stored_oauth", lambda slug: mag.long_token_oauth(LONG))
+        calls = []
+        self.patch("probe", lambda slug: (calls.append(slug), usage(10, 2))[1])
+        orch = self.orchestrator(a={**usage(30, 2), "ts": 0, "seen": time.time()})
+        orch.refresh("a")
+        self.assertEqual(calls, [])
+        orch._usage["a"]["seen"] = time.time() - 2 * mag.LONG_PROBE_EVERY
+        orch.refresh("a")
+        self.assertEqual(calls, ["a"])
+
+    def test_list_shows_when_a_sign_in_ends(self):
+        self.patch("stored_oauth", lambda slug: {**oauth(slug), "refreshTokenExpiresAt": (time.time() + 3 * DAY) * 1000})
+        self.assertIn("mag login claude", mag.sign_in_note("claude", "a"))
+        self.patch("stored_oauth", lambda slug: mag.long_token_oauth(LONG))
+        note = mag.sign_in_note("claude", "a")
+        self.assertNotIn("⚠", note)
+        self.assertEqual(mag.sign_in_note("codex", "a"), "")
