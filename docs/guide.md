@@ -404,7 +404,7 @@ and turns off Remote Control and some tools, so the relay remains the entry poin
 
 | URL | Transport |
 | --- | --- |
-| `ssh://[user@]host[:port]` | magazine keeps `ssh -N -L 127.0.0.1:47831:localhost:47830 host` open in its background service. No port has to be opened on the server; your ssh configuration (keys, `ProxyCommand`) is used |
+| `ssh://[user@]host[:port]` | magazine keeps `ssh -N -L 127.0.0.1:47831:127.0.0.1:47830 host` open in its background service. No port has to be opened on the server; your ssh configuration (keys, `ProxyCommand`) is used |
 | `http://host:port` | Plain HTTP. Prompts, responses and the key are not encrypted: use it only inside a network you trust, and start the server with `mag server on --bind ADDRESS` |
 | `https://host[/path]` | For a TLS-terminating reverse proxy in front of the server |
 

@@ -7319,7 +7319,7 @@ def tunnel_command(conf: dict | None) -> list | None:
     far = int(conf.get("server_port") or SERVER_DEFAULT_PORT)
     return (["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
              "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-             "-L", f"127.0.0.1:{local}:localhost:{far}"]
+             "-L", f"127.0.0.1:{local}:127.0.0.1:{far}"]
             + (["-p", str(u.port)] if u.port else []) + [dest])
 
 

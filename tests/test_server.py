@@ -719,7 +719,7 @@ class Modes(ServerBase):
     def test_an_ssh_url_becomes_a_local_port_forward(self):
         cmd = mag.tunnel_command({"url": "ssh://owner@kiyose", "tunnel_port": 5001, "server_port": 5002})
         self.assertEqual(cmd[0], "ssh")
-        self.assertEqual(cmd[cmd.index("-L") + 1], "127.0.0.1:5001:localhost:5002")
+        self.assertEqual(cmd[cmd.index("-L") + 1], "127.0.0.1:5001:127.0.0.1:5002")
         self.assertEqual(cmd[-1], "owner@kiyose")
         link = mag.RemoteLink({"url": "ssh://owner@kiyose", "tunnel_port": 5001}, KEY)
         self.assertEqual((link.host, link.port, link.tls), ("127.0.0.1", 5001, False))
@@ -732,7 +732,7 @@ class Modes(ServerBase):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             local = probe.getsockname()[1]
-        forwarder = (                                  # stands in for `ssh -N -L local:localhost:far host`
+        forwarder = (                                  # stands in for `ssh -N -L local:127.0.0.1:far host`
             "import socket,sys,threading\n"
             "l=socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
             "l.bind(('127.0.0.1', int(sys.argv[1]))); l.listen(8)\n"
