@@ -7,8 +7,16 @@ import json
 import os
 import subprocess
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 from test_mag import Base, mag
+
+def _reset_in(**delta):
+    # Reset times must lie in the future: a fixed date turns the cooldown they set into one that has already ended.
+    return (datetime.now(timezone.utc) + timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+WEEKLY_RESET = _reset_in(days=6)
 
 USAGE_JSON = {
     "status": "SUCCESS",
@@ -17,14 +25,14 @@ USAGE_JSON = {
          "description": "Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen",
          "buckets": [
              {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.96,
-              "reset_time": "2026-11-28T09:08:12Z"},
+              "reset_time": WEEKLY_RESET},
              {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.02,
-              "reset_time": "2026-11-21T14:08:12Z"}]},
+              "reset_time": _reset_in(hours=4)}]},
         {"name": "Claude and GPT models",
          "description": "Models within this group: Claude Opus 5.5, GPT-OSS 120B",
          "buckets": [
              {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1,
-              "reset_time": "2026-11-28T09:21:59Z"}]},
+              "reset_time": _reset_in(days=6, minutes=13)}]},
     ]}},
 }
 
@@ -165,7 +173,7 @@ class Usage(Fixture):
         self.assertEqual(by["Gemini 5-hour"]["pct"], 98.0)
         self.assertEqual(by["Gemini 5-hour"]["kind"], "five_hour")
         self.assertEqual(by["Claude/GPT weekly"]["pct"], 0.0)
-        self.assertEqual(by["Gemini weekly"]["resets_at"], mag.parse_iso("2026-11-28T09:08:12Z"))
+        self.assertEqual(by["Gemini weekly"]["resets_at"], mag.parse_iso(WEEKLY_RESET))
 
     def test_signed_out_never_launches_agy(self):
         self.fake_agy(USAGE_JSON)

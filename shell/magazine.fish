@@ -39,3 +39,13 @@ function codex --description 'codex (magazine: pick an account first)'
     command codex $argv
     return $status
 end
+
+# Antigravity CLI。magazine server に繋いでいるときは、サーバーが選んだアカウントの
+# ログインを起動前に受け取る（agy には中継の入口が無いため）。
+function agy --description 'agy (magazine: pick an account first)'
+    if _magazine_has_accounts; and command -q mag
+        command mag auto --no-probe --provider antigravity </dev/null
+    end
+    command agy $argv
+    return $status
+end

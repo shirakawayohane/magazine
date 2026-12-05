@@ -31,3 +31,13 @@ codex() {
   _magazine_py auto --no-probe --provider codex >/dev/null 2>&1
   command codex "$@"
 }
+
+# Antigravity CLI。magazine server に繋いでいるときは、サーバーが選んだアカウントの
+# ログインを起動前に受け取る（agy には中継の入口が無いため）。
+agy() {
+  local accounts="${MAGAZINE_HOME:-$HOME/.config/magazine}/accounts.json"
+  if [ -f "$accounts" ] && command -v mag >/dev/null 2>&1; then
+    _magazine_py auto --no-probe --provider antigravity </dev/null
+  fi
+  command agy "$@"
+}

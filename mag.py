@@ -30,10 +30,12 @@ import base64
 import contextlib
 import functools
 import hashlib
+import hmac
 import json
 import os
 import queue
 import re
+import secrets
 import select
 import shutil
 import socket
@@ -46,6 +48,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -195,6 +198,8 @@ DEFAULT_CONFIG = {
     "relay_port": 47821,
     # Codex の中継（openai_base_url の向け先）の待ち受けポート（127.0.0.1 のみ）
     "codex_relay_port": 47822,
+    # magazine server が全アカウントの残量を取り直す間隔（秒）。使用中で上限が近いものは別に短い間隔で見る
+    "server_usage_interval": 300,
 }
 
 # ── 小物 ────────────────────────────────────────────────────────────────
@@ -291,6 +296,31 @@ def serialized_relay_change(fn):
     return wrapped
 
 
+_CLAUDE_SWITCH = threading.local()
+
+
+@contextlib.contextmanager
+def claude_switch_lock():
+    """Claude の現用スロットと state の現在弾を、ひとまとまりで読み書きする区間。
+
+    `mag use` は「現用スロットを差し替える → 現在弾を手動選択として記録する」の
+    2 段で進む。その間に常駐監視の reconcile が割り込むと、差し替え前の
+    スロット（前の弾）と記録済みの新しい現在弾を見比べて「ずれている」と判断し、
+    前の弾へ書き戻す。書き戻しは自動扱いなので手動選択の印が消え、
+    数分後に「予備で動いている」とみなされてメインへ戻されてしまう。
+    同じスレッドの入れ子は素通しにする（flock は同じプロセスでも二重取得で止まる）。
+    """
+    if getattr(_CLAUDE_SWITCH, "held", False):
+        yield
+        return
+    with file_lock(os.path.join(ROOT, "locks", "claude-switch.lock")):
+        _CLAUDE_SWITCH.held = True
+        try:
+            yield
+        finally:
+            _CLAUDE_SWITCH.held = False
+
+
 def parse_iso(ts) -> float | None:
     if not ts:
         return None
@@ -323,6 +353,9 @@ SECRETS_DIR = os.path.join(ROOT, "secrets")
 
 
 def use_keychain() -> bool:
+    # MAGAZINE_KEYCHAIN=0: ファイルに保存する（キーチェーンを開けない常駐サーバーや検証用）
+    if os.environ.get("MAGAZINE_KEYCHAIN") == "0":
+        return False
     return IS_MAC and shutil.which("security") is not None
 
 
@@ -2287,17 +2320,22 @@ def reconcile_current() -> dict:
     保管してある refresh_token と突き合わせて現在弾を復元する。
     """
     fixed = {}
+    if server_enabled():
+        return fixed              # サーバーは自分のログインを持たない（枠はリクエストごとに選ぶ）
     sync_live_credentials()   # rotation で保管庫が古びるのを先に埋める
-    # 中継中は本体のログインが常にメインなので、そこから「使っている枠」は分からない
-    live = None if relay_enabled() else (current_oauth() or {}).get("refreshToken")
-    if live:
-        for a in accounts_of("claude"):
-            st = stored_oauth(a["slug"]) or {}
-            if st.get("refreshToken") == live and get_current("claude") != a["slug"]:
-                set_current("claude", a["slug"])
-                fixed["claude"] = a["slug"]
-                log(f"reconcile: claude の現在弾を {a['slug']} に修正")
-                break
+    # スロットの読み取りから現在弾の書き換えまでを、切り替え（do_load）と排他にする。
+    # 切り替えの途中で古いスロットを読むと、選んだばかりの弾を前の弾へ書き戻してしまう。
+    with claude_switch_lock():
+        # 中継中は本体のログインが常にメインなので、そこから「使っている枠」は分からない
+        live = None if relay_enabled() else (current_oauth() or {}).get("refreshToken")
+        if live:
+            for a in accounts_of("claude"):
+                st = stored_oauth(a["slug"]) or {}
+                if st.get("refreshToken") == live and get_current("claude") != a["slug"]:
+                    set_current("claude", a["slug"])
+                    fixed["claude"] = a["slug"]
+                    log(f"reconcile: claude の現在弾を {a['slug']} に修正")
+                    break
 
     matched = codex_sync_live()   # codex も rotation で保管庫が古びる
     if matched and get_current("codex") != matched and not codex_relay_enabled():
@@ -2358,7 +2396,7 @@ def probe(slug: str, quiet: bool = True) -> dict:
     oauth = stored_oauth(slug)
     # 現用の弾は「現用スロットの実物」で見る。本体がトークンを更新した直後は
     # 保管庫のコピーが古いままになるが、それは弾が死んだという意味ではない。
-    if (main_slug("claude") if relay_enabled() else get_current("claude")) == slug:
+    if not server_enabled() and (main_slug("claude") if relay_enabled() else get_current("claude")) == slug:
         live = current_oauth()
         if live and live.get("accessToken"):
             oauth = live
@@ -2426,6 +2464,8 @@ def is_usable(slug: str, p: dict = None) -> tuple[bool, str]:
 
 @serialized_relay_change
 def do_load(slug: str, reason: str = "") -> bool:
+    if server_enabled():
+        return server_select(slug, reason)
     if not relay_prepare_switch(provider_of(find_account(slug) or {})):
         return False
     if provider_of(find_account(slug) or {}) == "codex":
@@ -2434,7 +2474,11 @@ def do_load(slug: str, reason: str = "") -> bool:
         if ok and codex_relay_enabled():
             return True                   # ログインは動かしていないので、共有サーバーへ渡すものはない
         return codex_apply_selection() if ok else False
-    return _do_load(slug, reason)
+    if provider_of(find_account(slug) or {}) == "antigravity":
+        return _do_load(slug, reason)
+    # スロットの差し替えと現在弾の記録を、reconcile の読み取りと排他にする
+    with claude_switch_lock():
+        return _do_load(slug, reason)
 
 
 def _do_load(slug: str, reason: str = "") -> bool:
@@ -2581,6 +2625,13 @@ def main_ready(provider: str = "claude", probe_main: bool = True) -> tuple[str |
         _kind, pct = peak_window(p)
         if pct is not None and pct >= config()["hotswap_threshold"]:
             return None, f"main at {pct:.0f}%"
+        # モデル別の週次枠（7d/Fable など）は、使い切っても他のモデルは動くので
+        # 切替や使用可否の判定には混ぜない。ただ戻すのは義務ではなく、そのモデルを
+        # 使っていれば戻した途端に止まる。予備が動いている間は、枠が空くまで待つ。
+        for sc in p.get("scoped") or []:
+            spct = sc.get("pct")
+            if isinstance(spct, (int, float)) and spct >= config()["hotswap_threshold"]:
+                return None, f"main {sc.get('model')} at {spct:.0f}%"
     ok, why = is_usable(main, p)
     return (main, "ok") if ok else (None, why)
 
@@ -2620,6 +2671,8 @@ def store_credential(prov: str, slug: str, cred: dict) -> None:
 def refresh_entry(entry: dict, prov: str, cred: dict, ident: dict) -> None:
     """登録エントリの付随情報（プラン等）を最新のログイン結果で更新する。alias は触らない。"""
     entry["email"] = ident["email"]
+    entry.pop("lent", None)        # 借り物だったアカウントも、ログインし直せば自前の認証になる
+    entry.pop("lent_at", None)
     if prov == "codex":
         entry.update({"plan": ident.get("plan"), "account_id": ident.get("account_id")})
     elif prov == "antigravity":
@@ -2694,10 +2747,17 @@ def already_registered_error(slug: str, accs: list) -> str | None:
 def cmd_add(args) -> int:
     """今ログイン中のアカウントを弾倉に登録する。"""
     prov, alias = getattr(args, "provider", "claude"), args.alias.strip()
+    if remote_conf() and prov != "antigravity":
+        print(remote_own_login_hint(prov, alias), file=sys.stderr)
+        return 1
     cred, ident, err = live_identity(prov)
     if err:
         print(f"✗ {err}", file=sys.stderr)
         return 1
+    if remote_conf():
+        # Google のログインは複数の PC で同じものを使えるので、そのままサーバーへ登録できる
+        return remote_cli(["_register"], stdin=json.dumps(
+            {"provider": prov, "alias": alias, "cred": cred, "ident": ident}))
     accs = accounts()
     slug = slug_for(prov, ident["email"])
     if err := already_registered_error(slug, accs) or label_conflict_error(alias, accs):
@@ -2835,6 +2895,25 @@ def isolated_login(prov: str) -> tuple[dict | None, dict | None, str | None]:
 def cmd_login(args) -> int:
     """使用中の認証に触れずに別アカウントでログインし、alias を付けて登録する。"""
     prov, alias = args.provider, args.alias.strip()
+    rem = remote_conf()
+    if rem:
+        # 登録先はサーバー。ブラウザでのログインだけをこの PC で行い、結果をサーバーへ渡す。
+        if remote_cli(["_register"], stdin=json.dumps({"check": True, "provider": prov, "alias": alias})) != 0:
+            return 1
+    elif rc := login_precheck(prov, alias):
+        return rc
+    cred, ident, err = isolated_login(prov)
+    if err:
+        print(f"✗ {err}", file=sys.stderr)
+        return 1
+    if rem:
+        return remote_cli(["_register"], stdin=json.dumps(
+            {"provider": prov, "alias": alias, "cred": cred, "ident": ident}))
+    return login_register(prov, alias, cred, ident)
+
+
+def login_precheck(prov: str, alias: str) -> int:
+    """ログインを始める前に分かる alias の問題を弾く。"""
     if not alias:
         print(T("✗ alias is empty", "✗ alias が空です"), file=sys.stderr)
         return 1
@@ -2851,10 +2930,11 @@ def cmd_login(args) -> int:
     if taken:
         print(T(f"note: alias '{alias}' is {describe(taken)}. Signing in as that account re-stores its credentials; any other account is refused.",
                 f"注: alias '{alias}' は {describe(taken)} です。同じアカウントでログインすれば認証の入れ直し、別アカウントなら拒否します。"))
-    cred, ident, err = isolated_login(prov)
-    if err:
-        print(f"✗ {err}", file=sys.stderr)
-        return 1
+    return 0
+
+
+def login_register(prov: str, alias: str, cred: dict, ident: dict) -> int:
+    """ログインで得た認証情報を、alias を付けて登録する（登録済みなら入れ直す）。"""
     accs = accounts()   # ログインの間に変わっているかもしれないので読み直す
     slug = slug_for(prov, ident["email"])
     hit = next((a for a in accs if a["slug"] == slug), None)
@@ -2863,8 +2943,12 @@ def cmd_login(args) -> int:
             print(f"✗ {err}", file=sys.stderr)
             return 1
         register_new(prov, slug, alias, cred, ident, accs)
-        print(T(f"  the active {prov} account is unchanged — switch with `mag use {alias}`",
-                f"  使用中の {prov} アカウントはそのままです — 切り替えるなら `mag use {alias}`"))
+        if server_enabled():
+            print(T("  the server uses it in turn (soonest weekly reset first)",
+                    "  サーバーが順番に使います（週次の更新が近いものから）"))
+        else:
+            print(T(f"  the active {prov} account is unchanged — switch with `mag use {alias}`",
+                    f"  使用中の {prov} アカウントはそのままです — 切り替えるなら `mag use {alias}`"))
         return 0
     # 登録済みのアカウントに再ログインした
     store_credential(prov, slug, cred)
@@ -2896,6 +2980,9 @@ def cmd_update(args) -> int:
     別アカウントでログインしたまま呼ぶと、その alias の保管庫を上書きして
     しまうので、本人確認が取れてメールが一致するときだけ通す。
     """
+    if remote_conf():
+        print(remote_own_login_hint("PROVIDER", args.alias), file=sys.stderr)
+        return 1
     acct, err = resolve_account(args.alias)
     if not acct:
         print(f"✗ {err}", file=sys.stderr)
@@ -2960,6 +3047,13 @@ def cmd_main(args) -> int:
     """メインアカウントを指定・表示・解除する（provider ごとに 1 つ）。"""
     clear = getattr(args, "clear", None)
     target = getattr(args, "provider", None)
+    if (server_enabled() or remote_conf()) and (args.name or "").strip().lower() != "clear" and not clear:
+        print(T("With a magazine server there is no main account to choose: each machine's own sign-in keeps"
+                " Artifacts and the rest, and the server picks whose usage each request spends.",
+                "magazine server を使うときは、メインを選ぶ必要がありません。Artifact などは各 PC のログインに残り、"
+                "どのアカウントの枠で送るかはサーバーがリクエストごとに選びます。"),
+              file=sys.stderr if args.name else sys.stdout)
+        return 1 if args.name else 0
     if (args.name or "").strip().lower() == "clear":
         clear = target or "all"
     elif target:
@@ -3066,7 +3160,8 @@ def cmd_relay(args) -> int:
         rc = 0
         if action == "on" and len(provs) > 1:
             # 両方まとめて ON のときは、メインのある方だけ（どちらも無ければ Claude の案内を出す）
-            provs = tuple(p for p in provs if main_slug(p)) or ("claude",)
+            provs = (tuple(p for p in provs if main_slug(p)) or ("claude",)) if not remote_conf() else \
+                tuple(p for p in provs if p == "claude" or (codex_live_auth() and not codex_config_conflict()))
         for prov in provs:
             if action == "off" and len(provs) > 1 and prov == "codex" \
                     and not (codex_relay_enabled() or codex_config_installed()):
@@ -3079,6 +3174,24 @@ def cmd_relay(args) -> int:
 
     # status
     rc = 0
+    rem = remote_conf()
+    if rem:
+        for prov, app, on, listening, wired, url in (
+                ("claude", "Claude", relay_enabled(), relay_listening, relay_settings_installed, relay_url()),
+                ("codex", "Codex", codex_relay_enabled(), codex_relay_listening, codex_config_installed, codex_relay_url())):
+            if prov not in provs:
+                continue
+            print(T(f"{app} relay: {'on' if on else 'off'}", f"{app} の中継: {'ON' if on else 'OFF'}"))
+            if on:
+                ok_l, ok_w = listening(), wired()
+                rc |= int(not (ok_l and ok_w))
+                print(T(f"  login: this machine's own sign-in   usage: chosen by {rem['url']}",
+                        f"  ログイン: この PC のログイン   利用枠: {rem['url']} が選びます"))
+                print(T(f"  listening: {'yes' if ok_l else 'NO'} ({url})",
+                        f"  待ち受け: {'OK' if ok_l else 'なし'} ({url})"))
+                print(T(f"  settings: {'ok' if ok_w else 'missing — run `mag relay on`'}",
+                        f"  設定: {'OK' if ok_w else 'なし — `mag relay on` を再実行'}"))
+        return rc
     if "codex" in provs:
         con = codex_relay_enabled()
         print(T(f"Codex relay: {'on' if con else 'off'}", f"Codex の中継: {'ON' if con else 'OFF'}"))
@@ -3119,7 +3232,12 @@ def relay_turn_on(*, operation: str = "mag relay on") -> int:
         print(T("✗ the relay is not supported on Windows yet", "✗ 中継は Windows ではまだ使えません"), file=sys.stderr)
         return 1
     main = main_slug("claude")
-    if not main:
+    rem = remote_conf()
+    if rem and not current_oauth():
+        print(T("✗ sign in to Claude Code on this machine first: `claude auth login`",
+                "✗ 先にこの PC の Claude Code でログインしてください: `claude auth login`"), file=sys.stderr)
+        return 1
+    if not main and not rem:
         print(T("✗ choose the main account first: `mag main ALIAS`",
                 "✗ 先にメインアカウントを決めてください: `mag main ALIAS`"), file=sys.stderr)
         return 1
@@ -3141,7 +3259,7 @@ def relay_turn_on(*, operation: str = "mag relay on") -> int:
         if err:
             raise RuntimeError(err)
         step = "main_login"
-        err = install_main_login()
+        err = None if rem else install_main_login()   # サーバー利用時は、この PC のログインがそのままメイン
         if err:
             raise RuntimeError(err)
         step = "apply_client_settings"
@@ -3153,6 +3271,14 @@ def relay_turn_on(*, operation: str = "mag relay on") -> int:
         print(T(f"✗ could not enable Claude Code relay: {e}", f"✗ Claude Code の中継を有効にできません: {e}"),
               file=sys.stderr)
         return 1
+    if rem:
+        print(T(f"✓ relay on: Claude Code stays signed in on this machine; conversations use the accounts on {rem['url']}",
+                f"✓ 中継 ON: Claude Code のログインはこの PC のまま、会話は {rem['url']} のアカウントの枠で送ります"))
+        print(T("  If the server cannot be reached, requests go out on this machine's own sign-in.",
+                "  サーバーに届かないときは、この PC のログインの枠でそのまま送ります。"))
+        print(T("  Restart Claude Code sessions that were already open.",
+                "  開いていた Claude Code のセッションは再起動してください。"))
+        return 0
     print(T(f"✓ relay on: Claude Code stays signed in to {describe(find_account(main))};"
             f" usage is charged to {label_of(get_current('claude'))}",
             f"✓ 中継 ON: Claude Code のログインは {describe(find_account(main))} のまま、"
@@ -3172,7 +3298,8 @@ def relay_turn_off(*, operation: str = "mag relay off") -> int:
     if not enabled and not relay_settings_installed():
         print(T("relay is already off", "中継はすでに OFF です"))
         return 0
-    selected = get_current("claude") if enabled else None
+    # サーバー利用時は、この PC の保管庫を使っていない。ログインを入れ替えずに設定だけ戻す。
+    selected = get_current("claude") if enabled and not remote_conf() else None
     manual = selected and manually_selected(selected)
     try:
         relay_settings_apply(False)
@@ -3241,13 +3368,15 @@ def cmd_status(args) -> int:
         cur = get_current(prov)
         print(T(f"━━ {title} ━━  {len(accs)} account(s)   active: {label_of(cur) if cur else '(none)'}",
                 f"━━ {title} ━━  {len(accs)} 個   使用中: {label_of(cur) if cur else '(なし)'}"))
-        if prov == "claude" and relay_enabled():
+        if server_enabled():
+            print("   " + server_banner(prov))
+        elif prov == "claude" and relay_enabled():
             ok = relay_listening()
             print(T(f"   relay on: signed in as {label_of(main_slug('claude'))} (Artifacts etc.),"
                     f" usage from ▶{'' if ok else '   ⚠ relay not listening'}",
                     f"   中継 ON: ログインは {label_of(main_slug('claude'))}（Artifact など）、利用枠は ▶"
                     f"{'' if ok else '   ⚠ 中継が待ち受けていません'}"))
-        if prov == "codex" and codex_relay_enabled():
+        if prov == "codex" and codex_relay_enabled() and not server_enabled():
             ok = codex_relay_listening()
             print(T(f"   relay on: signed in as {label_of(main_slug('codex'))} (remote control etc.),"
                     f" usage from ▶{'' if ok else '   ⚠ relay not listening'}",
@@ -3267,7 +3396,7 @@ def _print_magazine(accs: list, prov: str, args, pre: "UsagePrefetch | None" = N
     for a in accs:
         slug = a["slug"]
         mark = "▶" if slug == cur else " "
-        line = f"{mark} {display(a)}{main_mark(slug)}  \033[2m{a.get('email') or ''}\033[0m"
+        line = f"{mark} {display(a)}{main_mark(slug)}{paying_tags(prov, slug)}  \033[2m{a.get('email') or ''}\033[0m"
         if args.quick or prov in ("codex", "antigravity"):
             left = cooldown_left(slug)
             extra = a.get("plan")
@@ -3581,9 +3710,11 @@ def cmd_limits(args) -> int:
             continue
         width = max([display_width(w["label"]) for r in group for w in r["windows"]] + [12])
         print(f"\n\033[1m{titles[prov]}\033[0m")
+        if server_enabled():
+            print(f"   \033[2m{server_banner(prov)}\033[0m")
         for r in group:
             mark = "\033[32m▶\033[0m" if r["current"] else " "
-            name = f"{r['label']}" + (main_mark(r["slug"]) if r.get("main") else "")
+            name = f"{r['label']}" + (main_mark(r["slug"]) if r.get("main") else "") + paying_tags(prov, r["slug"])
             head = f" {mark} {name}"
             if r["cooldown"] > 0:
                 cd = state()["cooldowns"][r["slug"]]
@@ -3658,18 +3789,32 @@ def resolve_account(needle: str) -> tuple[dict | None, str]:
 
 @serialized_relay_change
 def cmd_load(args) -> int:
-    acct, _ = resolve_account(args.alias)
+    acct, _ = resolve_account(args.alias or "")
     lock = codex_auth_lock() if acct and provider_of(acct) == "codex" else contextlib.nullcontext()
     with lock:
         return _cmd_load(args)
 
 
 def _cmd_load(args) -> int:
-    acct, err = resolve_account(args.alias)
+    if getattr(args, "auto", False):
+        with edit_state() as s:
+            had = dict(s.get("manual_selection") or {})
+            s["manual_selection"] = {}
+        print(T("✓ back to automatic selection" + (f" (was: {', '.join(label_of(v) for v in had.values())})" if had else ""),
+                "✓ 自動選択に戻しました" + (f"（解除: {', '.join(label_of(v) for v in had.values())}）" if had else "")))
+        return 0
+    acct, err = resolve_account(args.alias or "")
     if not acct:
         print(f"✗ {err}", file=sys.stderr)
         return 1
     prov = provider_of(acct)
+    if server_enabled():
+        if not do_load(acct["slug"], "manual"):
+            return 1
+        print(T(f"📌 pinned: {describe(acct)}", f"📌 固定: {describe(acct)}"))
+        print(T("  Used first until it runs out; `mag use --auto` returns to the automatic order.",
+                "  使い切るまで優先して使います。自動の順番に戻すなら `mag use --auto`。"))
+        return 0
     if not relay_prepare_switch(prov, operation="mag use"):
         return 1
     restart_codex = getattr(args, "restart_codex", False)
@@ -3718,6 +3863,21 @@ def _cmd_load(args) -> int:
 def cmd_next(args) -> int:
     prov = getattr(args, "provider", "claude")
     cur = get_current(prov)
+    if server_enabled():
+        # サーバーは週次の更新が近い順に使う。次の候補を固定して先に進める。
+        order = Orchestrator().candidates(prov)
+        if not order:
+            print(T(f"✗ No usable {prov} account left.", f"✗ 使える {prov} アカウントがありません。"), file=sys.stderr)
+            return 2
+        slug = order[(order.index(cur) + 1) % len(order)] if cur in order else order[0]
+        if slug == cur:
+            print(T(f"= keeping: {label_of(slug)}", f"= そのまま使用: {label_of(slug)}"))
+            return 0
+        if not do_load(slug, "manual"):
+            return 1
+        print(T(f"📌 pinned: {describe(find_account(slug))} — `mag use --auto` returns to the automatic order",
+                f"📌 固定: {describe(find_account(slug))} — 自動の順番に戻すなら `mag use --auto`"))
+        return 0
     slug, report = next_slug(cur, probe_all=not args.no_probe, provider=prov)
     if not slug:
         print(T(f"✗ No usable {prov} account left.", f"✗ 使える {prov} アカウントがありません。"), file=sys.stderr)
@@ -3747,6 +3907,10 @@ def cmd_auto(args) -> int:
     起動を遅らせないことと、CLI 本体に干渉しないことを優先する。
     """
     prov = getattr(args, "provider", "claude")
+    if remote_conf():
+        return remote_auto(prov)
+    if server_enabled():
+        return 0                   # 枠はサーバーがリクエストごとに選ぶ
     clear_expired_cooldowns()
     if not accounts_of(prov):
         return 0  # 未設定なら何もしない（通常の起動を邪魔しない）
@@ -3809,6 +3973,8 @@ def cmd_hit(args) -> int:
     kind = (state().get("cooldowns") or {}).get(cur, {}).get("kind") or kind
     print(T(f"⛔ marked as limited: {label_of(cur)} ({kind})",
             f"⛔ 上限到達として記録: {label_of(cur)} ({kind})"))
+    if server_enabled():
+        return 0                   # 次のリクエストから、サーバーが別のアカウントを選ぶ
     return cmd_next(argparse.Namespace(no_probe=False))
 
 
@@ -3851,7 +4017,13 @@ def cmd_statusline(args) -> int:
     if effort:
         parts.append(f"effort:{effort}")
     accs = accounts()
-    if accs and cur:
+    if remote_conf():
+        paying = (state().get("remote_paying") or {}).get("claude") or {}
+        model_id = str((data.get("model") or {}).get("id") or "").lower()
+        hit = next((v for pool, v in paying.items() if pool and pool.lower() in model_id), None) or paying.get("")
+        if hit and hit.get("label"):
+            parts.append(f"acct:{hit['label']}" if LANG == "en" else f"アカウント:{hit['label']}")
+    elif accs and cur:
         slugs = [a["slug"] for a in accs]
         idx = slugs.index(cur) + 1 if cur in slugs else 0
         ready = sum(1 for s_ in slugs if cooldown_left(s_) == 0)
@@ -4683,6 +4855,7 @@ class RelayServer:
     # Two sockets per tunnel: leave room under a 256-FD limit for the watcher,
     # credential helpers and the listening socket (64 * 2 = 128 descriptors).
     MAX_CONNECTIONS = 64
+    host = "127.0.0.1"
 
     def __init__(self, port: int, auth: RelayAuth | None = None):
         self.port = port
@@ -4705,7 +4878,7 @@ class RelayServer:
         self.sock = s
         try:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("127.0.0.1", self.port))
+            s.bind((self.host, self.port))
             s.listen(128)
             s.settimeout(0.5)
             self.server_ctx()        # 証明書の不備はここで分かるようにする
@@ -4714,7 +4887,7 @@ class RelayServer:
         except Exception:
             self.stop()
             raise
-        log(f"relay: 127.0.0.1:{self.port} で待ち受け開始")
+        log(f"relay: {self.host}:{self.port} で待ち受け開始")
 
     def stop(self) -> None:
         s = self.sock
@@ -4804,6 +4977,18 @@ class RelayServer:
             client.settimeout(30)
             upstream_raw.settimeout(30)
             tls_client = self.server_ctx().wrap_socket(client, server_side=True)
+            if remote_conf():
+                # magazine server に繋いでいる: 会話だけをサーバーへ回し、ほかは直接送る
+                tls_client.settimeout(None)
+                first = [upstream_raw]
+
+                def connect_direct():
+                    if first:      # CONNECT のときに張った接続。使わずに古くなっていたら張り直す
+                        with contextlib.suppress(OSError):
+                            return tls_wrap(first.pop(), RELAY_HOST)
+                    return tls_wrap(socket.create_connection((RELAY_HOST, 443), timeout=30), RELAY_HOST)
+                remote_relay_loop(tls_client, b"", "claude", self.auth._is_live, connect_direct)
+                return
             up_ctx = ssl.create_default_context()
             up_ctx.set_alpn_protocols(["http/1.1"])
             tls_up = up_ctx.wrap_socket(upstream_raw, server_hostname=RELAY_HOST)
@@ -4823,18 +5008,26 @@ _RELAY_FAIL_AT: dict = {}
 
 
 def relay_supervise() -> None:
-    """mag watch の周回ごとに呼ぶ。有効な中継を動かし、無効になったものを止める。"""
+    """専用の relay サービスで、有効な中継を起動し、無効になった中継を止める。"""
+    tunnel_supervise()
+    lend_tick()
     for prov, want, make, who in (
             ("claude", relay_enabled(), lambda: RelayServer(relay_port()), "Claude Code"),
-            ("codex", codex_relay_enabled(), lambda: CodexRelayServer(codex_relay_port()), "Codex")):
+            ("codex", codex_relay_enabled(), lambda: CodexRelayServer(codex_relay_port()), "Codex"),
+            ("server", server_enabled(), lambda: MagServer(*server_addr()), "magazine server")):
         srv = _RELAY_SERVERS.get(prov)
+        if srv and prov == "server" and want and (srv.host, srv.port) != server_addr():
+            srv.stop()                    # 待ち受け先を変えたら立て直す
+            _RELAY_SERVERS.pop(prov, None)
+            srv = None
         if want and not (srv and srv.alive()):
             if now() - _RELAY_FAIL_AT.get(prov, 0) < 60:
                 continue
             if srv:
                 srv.stop()
                 _RELAY_SERVERS.pop(prov, None)
-            listening = relay_listening if prov == "claude" else codex_relay_listening
+            listening = {"claude": relay_listening, "codex": codex_relay_listening,
+                         "server": server_listening}[prov]
             if listening(0.2):
                 continue
             try:
@@ -4870,7 +5063,13 @@ def _relay_service_cmd() -> list:
 
 
 def _relay_service_env() -> dict:
-    return {k: os.environ[k] for k in RELAY_SERVICE_ENV if os.environ.get(k)}
+    env = {k: os.environ[k] for k in RELAY_SERVICE_ENV if os.environ.get(k)}
+    # ssh で繋ぐときは、サービスからも ssh と ProxyCommand（cloudflared など）が見つかるようにする。
+    # 接続したときの PATH を使う（実行するたびに変わると、そのたびにサービスを入れ直してしまう）。
+    path = (remote_conf() or {}).get("path")
+    if path:
+        env["PATH"] = path
+    return env
 
 
 def _relay_launchd_path() -> str:
@@ -5048,6 +5247,7 @@ def relay_serve_forever() -> int:
         for srv in list(_RELAY_SERVERS.values()):
             srv.stop()
         _RELAY_SERVERS.clear()
+        tunnel_stop()
 
 
 def relay_ensure_running(prov: str) -> str | None:
@@ -5071,7 +5271,8 @@ def relay_ensure_running(prov: str) -> str | None:
 
 
 def relay_stop_if_unused(prov: str, operation: str) -> None:
-    if not relay_enabled() and not codex_relay_enabled() and relay_service_installed():
+    if (not relay_enabled() and not codex_relay_enabled() and not server_enabled()
+            and not tunnel_command(remote_conf()) and relay_service_installed()):
         relay_service_stop(prov, operation)
 
 
@@ -5095,7 +5296,7 @@ def relay_prepare_switch(prov: str, *, operation: str = "account switch") -> boo
     installed = relay_settings_installed if prov == "claude" else codex_config_installed
     apply = relay_settings_apply if prov == "claude" else codex_config_apply
     set_enabled = set_relay_enabled if prov == "claude" else set_codex_relay_enabled
-    if enabled() and not main_slug(prov):
+    if enabled() and not main_slug(prov) and not remote_conf():
         # An orphan flag must not make `use` report a switch it never applies.
         relay_audit(prov, operation, "verify_main_account", "missing")
         apply(False)
@@ -5389,6 +5590,10 @@ class CodexRelayServer(RelayServer):
             head, rest = _recv_head(client, b"")
             if not head or _relay_health_reply(client, head, "codex"):
                 return
+            if remote_conf():
+                client.settimeout(None)
+                remote_relay_loop(client, head + rest, "codex", self.auth._is_live, self.connect_upstream)
+                return
             try:
                 upstream = self.connect_upstream()
             except (OSError, ssl.SSLError):
@@ -5524,7 +5729,12 @@ def codex_relay_turn_on(*, operation: str = "mag relay on") -> int:
               file=sys.stderr)
         return 1
     main = main_slug("codex")
-    if not main:
+    rem = remote_conf()
+    if rem and not ((codex_live_auth() or {}).get("tokens") or {}).get("access_token"):
+        print(T("✗ sign in to Codex on this machine first: `codex login`",
+                "✗ 先にこの PC の Codex でログインしてください: `codex login`"), file=sys.stderr)
+        return 1
+    if not main and not rem:
         print(T("✗ choose the main Codex account first: `mag main ALIAS`",
                 "✗ 先に Codex のメインアカウントを決めてください: `mag main ALIAS`"), file=sys.stderr)
         return 1
@@ -5539,7 +5749,7 @@ def codex_relay_turn_on(*, operation: str = "mag relay on") -> int:
         if err:
             raise RuntimeError(err)
         step = "main_login"
-        err = codex_install_main_login()
+        err = None if rem else codex_install_main_login()
         if err:
             raise RuntimeError(err)
         step = "apply_client_settings"
@@ -5550,6 +5760,12 @@ def codex_relay_turn_on(*, operation: str = "mag relay on") -> int:
         reconcile_current()
         print(T(f"✗ could not enable Codex relay: {e}", f"✗ Codex の中継を有効にできません: {e}"), file=sys.stderr)
         return 1
+    if rem:
+        print(T(f"✓ Codex relay on: Codex stays signed in on this machine; conversations use the accounts on {rem['url']}",
+                f"✓ Codex の中継 ON: Codex のログインはこの PC のまま、会話は {rem['url']} のアカウントの枠で送ります"))
+        print(T("  Restart Codex (the app, open sessions and its background server) to use it.",
+                "  Codex（アプリ・開いているセッション・常駐サーバー）を再起動すると使われます。"))
+        return 0
     print(T(f"✓ Codex relay on: Codex stays signed in to {describe(find_account(main))};"
             f" usage is charged to {label_of(get_current('codex'))}",
             f"✓ Codex の中継 ON: Codex のログインは {describe(find_account(main))} のまま、"
@@ -5706,6 +5922,1962 @@ def install_main_login() -> str | None:
     return None
 
 
+# ── magazine server（複数の PC から同じアカウント群を使うための司令塔） ───────────
+# サーバーが全アカウントの認証を持ち、会話リクエストを 1 件ずつ「どのアカウントの枠で
+# 送るか」決めて上流へ送る。クライアント側の PC は、これまでの中継（relay）がそのまま
+# 窓口になる: ログイン（Artifact・Remote Control など）はその PC のまま、会話だけを
+# 鍵付きでサーバーへ回す。サーバーに届かないときは、その PC のログインの枠でそのまま送る。
+#
+# 認証情報の持ち主はサーバーだけにする。Anthropic / OpenAI の refresh token は使い捨てで、
+# 同じログインを 2 台が更新すると片方が失効するため、クライアントへは渡さない
+# （Google のログインを保存先ごと差し替える Antigravity だけは例外で、起動時に渡す）。
+SERVER_SERVICE = "claude-magazine-server"      # 鍵の保管名（サーバー側 "server" / クライアント側 "client"）
+SERVER_PREFIX = "/_magazine"
+SERVER_DEFAULT_PORT = 47830
+SERVER_TUNNEL_PORT = 47831                     # ssh:// で繋ぐとき、この PC 側に開くポート
+SERVER_BODY_LIMIT = 256 * 1024 * 1024
+SERVER_IO = 900.0                              # 通信が止まったとみなす秒数
+SERVER_CLI_TIMEOUT = 180.0
+# クライアントからそのまま実行できるコマンド（台帳と枠の操作だけ）
+REMOTE_FORWARD = ("remove", "rm", "rename", "mv", "status", "st", "list", "ls", "limits", "l",
+                  "load", "use", "next", "hit")
+SERVER_CLI = REMOTE_FORWARD + ("_register",)
+ORCH_USAGE_PATH = os.path.join(ROOT, "server-usage.json")
+ORCH_VIEW_TTL = 1.0
+ORCH_HOLD_AUTH = 600.0         # 401/403 を返したアカウントを外しておく秒数
+ORCH_HOLD_UNKNOWN = 300.0      # 429 で復帰時刻が分からないとき
+ORCH_RL_PREFIX = "anthropic-ratelimit-unified-"
+REMOTE_DOWN_HOLD = 5.0         # サーバーに届かなかった直後、試さずに直接送る秒数
+
+
+def server_conf() -> dict:
+    return state().get("server") or {}
+
+
+def server_enabled() -> bool:
+    """この PC が magazine server として動く設定か。"""
+    return bool(server_conf().get("enabled"))
+
+
+def server_addr() -> tuple[str, int]:
+    c = server_conf()
+    return str(c.get("bind") or "127.0.0.1"), int(c.get("port") or SERVER_DEFAULT_PORT)
+
+
+def server_key() -> str | None:
+    return (kc_read(SERVER_SERVICE, "server") or {}).get("key")
+
+
+def remote_conf() -> dict | None:
+    """接続先の magazine server の設定。繋いでいなければ None。"""
+    if os.environ.get("MAGAZINE_SERVER_EXEC"):
+        return None            # サーバーが自分の中で実行しているコマンドは、手元の台帳を見る
+    r = state().get("remote") or {}
+    return r if r.get("url") else None
+
+
+# ── HTTP/1.1 を 1 件ずつ扱う小物（サーバーとクライアント側の中継で共用） ──
+def http_parse_head(head: bytes) -> tuple[str, str, dict, list]:
+    """(最初の語, 2 番目の語, 小文字ヘッダー辞書, 行)。リクエストなら (メソッド, パス, …)。"""
+    lines = head.decode("latin-1").split("\r\n")
+    parts = lines[0].split(" ", 2)
+    hdr = {}
+    for ln in lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            hdr[k.strip().lower()] = v.strip()
+    return parts[0], (parts[1] if len(parts) > 1 else ""), hdr, lines
+
+
+def http_rewrite_head(first: str, lines: list, replace: dict, drop: tuple = ()) -> bytes:
+    """頭を組み直す。replace は {小文字のヘッダー名: 行全体}。
+
+    並び順は元のまま保ち、無かったものは末尾に足す。値が None の名前と、
+    drop のどれかで始まる名前は落とす。
+    """
+    out, seen = [first], set()
+    for ln in lines[1:]:
+        if not ln or ":" not in ln:
+            continue
+        key = ln.split(":", 1)[0].strip().lower()
+        if key in replace:
+            if key not in seen and replace[key] is not None:
+                out.append(replace[key])
+            seen.add(key)
+        elif not (drop and key.startswith(drop)):
+            out.append(ln)
+    out += [v for k, v in replace.items() if k not in seen and v is not None]
+    return ("\r\n".join(out) + "\r\n\r\n").encode("latin-1")
+
+
+def http_read_body(sock, buf: bytes, hdr: dict, limit: int = SERVER_BODY_LIMIT) -> tuple[bytes, bytes]:
+    """本文を最後まで読む（chunked は解いて返す）。返り値: (本文, 読み過ぎた分)。"""
+    if "chunked" in hdr.get("transfer-encoding", "").lower():
+        body = bytearray()
+
+        def line():
+            nonlocal buf
+            while b"\r\n" not in buf:
+                data = sock.recv(65536)
+                if not data:
+                    raise EOFError
+                buf += data
+            ln, buf = buf.split(b"\r\n", 1)
+            return ln
+
+        while True:
+            size = int(line().split(b";")[0].strip() or b"0", 16)
+            if size == 0:
+                while line():           # トレーラーを空行まで
+                    pass
+                return bytes(body), buf
+            if len(body) + size > limit:
+                raise ValueError("body too large")
+            while len(buf) < size + 2:
+                data = sock.recv(65536)
+                if not data:
+                    raise EOFError
+                buf += data
+            body += buf[:size]
+            buf = buf[size + 2:]
+    n = int(hdr.get("content-length") or 0)
+    if n > limit:
+        raise ValueError("body too large")
+    if len(buf) >= n:
+        return buf[:n], buf[n:]
+    acc = bytearray(buf)
+    while len(acc) < n:
+        data = sock.recv(min(1 << 20, n - len(acc)))
+        if not data:
+            raise EOFError
+        acc += data
+    return bytes(acc), b""
+
+
+def http_read_response(sock, buf: bytes = b"") -> tuple[bytes, int, dict, bytes]:
+    """応答の頭を読む（100 Continue などの途中経過は読み飛ばす）。(頭, 状態, ヘッダー, 残り)"""
+    while True:
+        head, buf = _recv_head(sock, buf)
+        if head is None:
+            raise EOFError("connection closed before a response")
+        _version, code, hdr, _lines = http_parse_head(head)
+        status = int(code) if code.isdigit() else 0
+        if status == 101 or not 100 <= status < 200:
+            return head, status, hdr, buf
+
+
+def http_relay_body(src, dst, buf: bytes, method: str, status: int, hdr: dict) -> tuple[bool, bool, bytes]:
+    """応答の本文を dst へ流す。返り値: (上流の接続を次も使えるか, 長さが分かる応答だったか, 残り)。
+
+    長さの分からない応答は上流が閉じるまで流す。受け手にも終わりを伝える方法が
+    接続を閉じることしか無いので、呼び出し側は受け手の接続も閉じること。
+    """
+    reuse = "close" not in hdr.get("connection", "").lower()
+    if method == "HEAD" or status in (204, 304) or status < 200:
+        return reuse, True, buf
+    if "chunked" in hdr.get("transfer-encoding", "").lower():
+        return reuse, True, _send_body_chunked(src, dst, buf)
+    if hdr.get("content-length") is not None:
+        return reuse, True, _send_body_exact(src, dst, buf, int(hdr["content-length"]))
+    if buf:
+        dst.sendall(buf)
+    while True:
+        data = src.recv(65536)
+        if not data:
+            return False, False, b""
+        dst.sendall(data)
+
+
+def http_strip_headers(head: bytes, prefix: str) -> bytes:
+    lines = head.decode("latin-1").split("\r\n")
+    return http_rewrite_head(lines[0], lines, {}, drop=(prefix,))
+
+
+def http_reply(sock, status: int, payload: dict, extra: tuple = (), close: bool = False) -> None:
+    """magazine server 自身の返事（上流の応答ではないもの）。"""
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
+              503: "Service Unavailable"}.get(status, "Error")
+    head = [f"HTTP/1.1 {status} {reason}", "Content-Type: application/json; charset=utf-8",
+            f"Content-Length: {len(body)}", f"X-Magazine-Server: {VERSION}", *extra]
+    if close:
+        head.append("Connection: close")
+    sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + body)
+
+
+class _Sink:
+    """読み捨て用の送り先。"""
+
+    def sendall(self, data) -> None:
+        pass
+
+
+class Upstreams:
+    """1 本のクライアント接続が使う上流への接続（宛先ごとに 1 本を使い回す）。"""
+
+    def __init__(self):
+        self.socks = {}
+
+    def drop(self, key) -> None:
+        _relay_close(self.socks.pop(key, None))
+
+    def close(self) -> None:
+        for key in list(self.socks):
+            self.drop(key)
+
+
+def http_exchange(ups: Upstreams, key, connect, head: bytes, body: bytes) -> tuple:
+    """リクエストを送り、応答の頭まで読む。(接続, 頭, 状態, ヘッダー, 残り)
+
+    使い回した接続は、相手が黙って閉じていることがある。その場合だけ張り直して
+    1 回送り直す（張ったばかりの接続で失敗したら、そのまま呼び出し側へ伝える）。
+    """
+    while True:
+        sock = ups.socks.get(key)
+        reused = sock is not None
+        try:
+            if sock is None:
+                sock = ups.socks[key] = connect()
+            sock.sendall(head)
+            if body:
+                sock.sendall(body)
+            return (sock, *http_read_response(sock))
+        except (OSError, EOFError, ValueError):
+            ups.drop(key)
+            if not reused:
+                raise
+
+
+_TLS_CTX = []
+
+
+def tls_wrap(raw, host: str):
+    if not _TLS_CTX:
+        ctx = ssl.create_default_context()
+        ctx.set_alpn_protocols(["http/1.1"])
+        _TLS_CTX.append(ctx)
+    try:
+        sock = _TLS_CTX[0].wrap_socket(raw, server_hostname=host)
+    except Exception:
+        raw.close()
+        raise
+    sock.settimeout(SERVER_IO)
+    return sock
+
+
+def server_connect_upstream(prov: str):
+    """上流（Anthropic / ChatGPT）へ繋ぐ。"""
+    host = RELAY_HOST if prov == "claude" else CODEX_UPSTREAM
+    return tls_wrap(socket.create_connection((host, 443), timeout=30), host)
+
+
+def body_model(body: bytes) -> str | None:
+    """会話リクエストの本文から、最上位の model を取り出す。"""
+    m = re.match(rb'\s*\{\s*"model"\s*:\s*"([^"\\]+)"', body)
+    if m:
+        return m.group(1).decode("utf-8", "replace")
+    try:
+        model = json.loads(body).get("model")
+    except (ValueError, AttributeError):
+        return None
+    return model if isinstance(model, str) else None
+
+
+# ── どのアカウントの枠で送るか ──
+def _future(ts) -> float | None:
+    """まだ来ていない時刻だけを返す（過ぎた時刻・0・不明は None）。"""
+    try:
+        ts = float(ts)
+    except (TypeError, ValueError):
+        return None
+    return ts if ts > now() else None
+
+
+def _when(v) -> float | None:
+    """ヘッダーの時刻（epoch 秒か ISO 8601）を epoch 秒にする。"""
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return parse_iso(str(v))
+
+
+def _spent(blk: dict | None, th: float) -> bool:
+    """この枠が th% 以上使われているか。更新時刻を過ぎた記録は、もう前の枠の数字なので数えない。"""
+    blk = blk or {}
+    pct = blk.get("pct")
+    if not isinstance(pct, (int, float)) or pct < th:
+        return False
+    ra = blk.get("resets_at")
+    try:
+        return not ra or float(ra) > now()
+    except (TypeError, ValueError):
+        return True
+
+
+class Orchestrator:
+    """会話リクエストごとに、枠を使うアカウントを決める。
+
+    - 使えるアカウントのうち、週次の枠の更新（リセット）が近いものから使う。
+      更新されると使い残しは消えるので、先に消える枠から使い切る。
+    - モデル別の週次枠（usage API が "Fable" などの名前で返すもの）は、全体の枠とは別に
+      数える。そのモデルの会話は、その枠が残っているアカウントの中から同じ規則で選ぶ。
+    - `mag use` で選んだアカウントは、使い切るまで最優先にする。
+    - 上流が 429 / 401 を返したアカウントは外し、同じリクエストを次のアカウントで送り直す。
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._view = (0.0, None)
+        saved = read_json(ORCH_USAGE_PATH, {})
+        self._usage = dict(saved) if isinstance(saved, dict) else {}   # slug -> 残量
+        self._hold = {}            # (slug, 枠の名前) -> この時刻まで使わない
+        self._hold_why = {}
+        self._paying = {}          # (provider, 枠の名前) -> 最後に選んだ slug
+        self._used = {}            # slug -> 最後に選んだ時刻
+        self._recorded = {}        # slug -> state へ残量を書いた時刻
+        self._asked = {}           # slug -> 残量を取りに行った時刻
+        self._polled = 0.0
+        self._claude_auth = RelayAuth()
+        self._codex_auth = CodexRelayAuth()
+        self.reprobe = set()       # すぐ残量を取り直したいアカウント
+        self.wake = threading.Event()
+
+    # ── 台帳と残量 ──
+    def view(self) -> dict:
+        with self._lock:
+            at, v = self._view
+            if v is None or now() - at > ORCH_VIEW_TTL:
+                v = {"accounts": accounts(), "state": state(), "config": config()}
+                self._view = (now(), v)
+            return v
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._view = (0.0, None)
+
+    def label(self, slug: str) -> str:
+        return display(next((a for a in self.view()["accounts"] if a["slug"] == slug), None) or {"slug": slug})
+
+    def usage_of(self, slug: str, st: dict) -> dict:
+        mine = self._usage.get(slug) or {}
+        seen = (st.get("limits") or {}).get(slug) or {}
+        if "seven_day" not in mine and seen.get("windows") and (seen.get("ts") or 0) >= (mine.get("ts") or 0):
+            return seen            # Codex / Antigravity は、最後に観測した枠の一覧を使う
+        return mine
+
+    def pool_of(self, prov: str, model: str | None) -> str:
+        """このモデルが属する、モデル別の枠の名前。無ければ ""（全体の枠だけ）。"""
+        if prov != "claude" or not model:
+            return ""
+        wanted = model.lower()
+        names = {sc.get("model") for u in list(self._usage.values()) for sc in (u.get("scoped") or [])
+                 if isinstance(sc, dict) and sc.get("model")}
+        for name in sorted(names, key=len, reverse=True):
+            if name.lower().replace(" ", "-") in wanted:
+                return name
+        return ""
+
+    def usable(self, prov: str, slug: str, pool: str, model: str | None, v: dict) -> tuple[bool, float | None, str]:
+        """(使えるか, 順番を決める更新時刻, 理由)。"""
+        st, cfg = v["state"], v["config"]
+        if cooldown_left(slug, st) > 0:
+            return False, None, "cooldown"
+        with self._lock:
+            held = max(self._hold.get((slug, ""), 0.0), self._hold.get((slug, pool), 0.0))
+        if held > now():
+            return False, None, "held"
+        u = self.usage_of(slug, st)
+        if u.get("dead"):
+            return False, None, "needs re-login"
+        pinned = (st.get("manual_selection") or {}).get(prov) == slug
+        if prov == "claude":
+            # 従量課金が有効なアカウントは、枠を超えると黙って課金が始まる。手前で離れる。
+            # 無効と分かっているアカウントは 429 で止まるだけなので、ほぼ使い切る
+            # （429 を受けたら、そのリクエストを次のアカウントで送り直す）。
+            metered_off = (u.get("metered") or {}).get("enabled") is False
+            th = 100.0 if pinned else float(cfg["seven_day_threshold"] if metered_off else cfg["hotswap_threshold"])
+            for k in ("five_hour", "seven_day"):
+                if _spent(u.get(k), th):
+                    return False, None, f"{WINDOW_LABEL[k]} {(u[k] or {}).get('pct'):.0f}%"
+            reset = _future((u.get("seven_day") or {}).get("resets_at"))
+            if pool:
+                sc = next((x for x in u.get("scoped") or [] if x.get("model") == pool), None)
+                if sc:
+                    if _spent(sc, th):
+                        return False, None, f"7d/{pool} {sc.get('pct'):.0f}%"
+                    reset = _future(sc.get("resets_at")) or reset
+            return True, reset, "ok"
+        th = 100.0 if pinned else float(cfg["hotswap_threshold"])
+        wins = [w for w in u.get("windows") or [] if isinstance(w, dict)]
+        if prov == "antigravity" and model:
+            wins = agy_relevant_windows(wins, model)
+        for w in wins:
+            if _spent(w, th):
+                return False, None, f"{w.get('label')} {w.get('pct'):.0f}%"
+        weekly = [w for w in wins if w.get("kind") == "seven_day" or (w.get("window_minutes") or 0) >= 10080]
+        resets = [r for r in (_future(w.get("resets_at")) for w in (weekly or wins)) if r]
+        return True, ((min(resets) if weekly else max(resets)) if resets else None), "ok"
+
+    def candidates(self, prov: str, model: str | None = None, exclude=()) -> list:
+        """使えるアカウントを、使う順に並べた slug の一覧。"""
+        v = self.view()
+        pool = self.pool_of(prov, model)
+        pin = (v["state"].get("manual_selection") or {}).get(prov)
+        rows = []
+        for i, a in enumerate(a for a in v["accounts"] if provider_of(a) == prov):
+            slug = a["slug"]
+            if slug in exclude:
+                continue
+            ok, reset, _why = self.usable(prov, slug, pool, model, v)
+            if ok:
+                # 手動で選んだもの → 更新が近いもの → まだ枠が始まっていないもの（待っても減らない）
+                rows.append((0 if slug == pin else 1, reset if reset else float("inf"), i, slug))
+        return [r[-1] for r in sorted(rows)]
+
+    def credential(self, prov: str, slug: str) -> dict | None:
+        try:
+            if prov == "claude":
+                tok = self._claude_auth.token_for(slug)
+                return {"token": tok} if tok else None
+            if prov == "codex":
+                got = self._codex_auth.token_for(slug)
+                return {"token": got[0], "account_id": got[1]} if got else None
+            cred = agy_stored_auth(slug)
+            return {"cred": cred} if agy_refresh_token(cred) else None
+        except Exception as e:
+            log(f"server: {slug} の認証を用意できません ({type(e).__name__})")
+            return None
+
+    def pick(self, prov: str, model: str | None = None, exclude=()) -> dict | None:
+        """このリクエストを送るアカウント。{slug, pool, token, …}。無ければ None。"""
+        pool = self.pool_of(prov, model)
+        for slug in self.candidates(prov, model, exclude):
+            cred = self.credential(prov, slug)
+            if not cred:
+                self.hold(slug, "", ORCH_HOLD_AUTH, "no usable credential")
+                with self._lock:
+                    self.reprobe.add(slug)
+                self.wake.set()
+                continue
+            self._used[slug] = now()
+            self.note_paying(prov, pool, slug, stand_in=bool(exclude))
+            return {"slug": slug, "pool": pool, **cred}
+        return None
+
+    def note_paying(self, prov: str, pool: str, slug: str, stand_in: bool = False) -> None:
+        with self._lock:
+            if self._paying.get((prov, pool)) == slug:
+                return
+            prev = self._paying.get((prov, pool))
+            self._paying[(prov, pool)] = slug
+        log(f"server: {prov}{'/' + pool if pool else ''} の枠: {prev or '-'} → {slug}")
+        with edit_state() as s:
+            s.setdefault("paying", {}).setdefault(prov, {})[pool] = slug
+            if not pool:
+                cur = s.get("current")
+                cur = dict(cur) if isinstance(cur, dict) else ({"claude": cur} if cur else {})
+                if cur.get(prov) != slug:
+                    cur[prov] = slug
+                    s["current"] = cur
+                    s.setdefault("last_switch_by", {})[prov] = now()
+                    s["last_switch"] = now()
+                # 手動で選んだアカウントを使い切って次へ移ったら、以後は自動の順番に戻す
+                # （1 件だけ別のアカウントで送り直したときは、選択を残す）
+                pins = s.get("manual_selection") or {}
+                if pins.get(prov) and pins[prov] != slug and not stand_in:
+                    pins.pop(prov, None)
+        self.invalidate()
+
+    def credentials_changed(self) -> None:
+        """登録・貸し出しで認証が入れ替わったかもしれない。覚えているトークンを捨て、認証が理由の除外を解く。"""
+        for auth in (self._claude_auth, self._codex_auth):
+            with auth._lock:
+                auth._tokens.clear()
+        with self._lock:
+            for key in [k for k, why in self._hold_why.items() if why in ("401", "no usable credential")]:
+                self._hold.pop(key, None)
+                self._hold_why.pop(key, None)
+                self.reprobe.add(key[0])
+            self.reprobe.update(slug for slug, u in self._usage.items() if u.get("dead"))
+        self.invalidate()
+        self.wake.set()
+
+    def hold(self, slug: str, pool: str, seconds: float, why: str) -> None:
+        with self._lock:
+            self._hold[(slug, pool)] = now() + max(30.0, seconds)
+            self._hold_why[(slug, pool)] = why
+        log(f"server: {slug}{'/' + pool if pool else ''} を {max(30.0, seconds):.0f} 秒外します ({why})")
+
+    # ── 上流の応答から分かること ──
+    def observe(self, prov: str, pick: dict, status: int, hdr: dict) -> str | None:
+        """応答を見て残量を更新する。別のアカウントで送り直すべきなら、その理由を返す。"""
+        slug, pool = pick["slug"], pick["pool"]
+        try:
+            if prov == "claude":
+                self._seen_claude(slug, pool, hdr)
+            elif prov == "codex":
+                self._seen_codex(slug, hdr)
+        except Exception as e:
+            log(f"server: 応答ヘッダーを読めません ({type(e).__name__}: {e})")
+        if status == 429:
+            self.limited(prov, slug, pool, hdr)
+            return "429"
+        if status == 401:
+            auth = self._claude_auth if prov == "claude" else self._codex_auth
+            with auth._lock:
+                auth._tokens.pop(slug, None)
+            self.hold(slug, "", ORCH_HOLD_AUTH, "401")
+            with self._lock:
+                self.reprobe.add(slug)
+            self.wake.set()
+            return "401"
+        if status == 403:
+            return "403"           # リクエスト側の理由かもしれない。外すかどうかは呼び出し側が決める
+        return None
+
+    @staticmethod
+    def _windows(hdr: dict) -> dict:
+        """応答ヘッダーが伝える枠ごとの値。{"5h": {...}, "7d": {...}, "7d_oi": {...}}
+
+        実際に届く形（2026-12 に確認）:
+          anthropic-ratelimit-unified-5h-utilization: 0.25     ← 0〜1 の割合
+          anthropic-ratelimit-unified-5h-reset: 1796463600     ← epoch 秒
+          anthropic-ratelimit-unified-5h-status: allowed
+        5h / 7d 以外の名前（7d_oi など）は、そのリクエストのモデルに掛かるモデル別の枠。
+        名前からモデルは分からないので、リクエストのモデルと突き合わせて読む。
+        """
+        out = {}
+        for k, v in hdr.items():
+            if not k.startswith(ORCH_RL_PREFIX):
+                continue
+            name, _, field = k[len(ORCH_RL_PREFIX):].rpartition("-")
+            if not name or name == "overage":
+                continue
+            if field == "utilization":
+                with contextlib.suppress(ValueError):
+                    out.setdefault(name, {})[field] = float(v)
+            elif field == "reset":
+                if (ts := _when(v)) is not None:
+                    out.setdefault(name, {})[field] = ts
+            elif field == "status":
+                out.setdefault(name, {})[field] = v.lower()
+            elif name.endswith("-at") and field == "limit":      # …-7d_oi-at-limit: true
+                out.setdefault(name[:-3], {})["at_limit"] = v.lower() == "true"
+        return out
+
+    def _seen_claude(self, slug: str, pool: str, hdr: dict) -> None:
+        wins = {n: d for n, d in self._windows(hdr).items() if "utilization" in d or "reset" in d}
+        if not wins:
+            return
+        extra = [n for n in wins if n not in ("5h", "7d")]
+        with self._lock:
+            u = dict(self._usage.get(slug) or {"ok": True, "five_hour": None, "seven_day": None, "scoped": []})
+            u["scoped"] = [dict(x) for x in u.get("scoped") or []]
+            for name, d in wins.items():
+                key = {"5h": "five_hour", "7d": "seven_day"}.get(name)
+                if key:
+                    blk = u[key] = dict(u.get(key) or {})
+                elif pool and len(extra) == 1:
+                    blk = next((x for x in u["scoped"] if x.get("model") == pool), None)
+                    if blk is None:
+                        blk = {"model": pool}
+                        u["scoped"].append(blk)
+                else:
+                    continue
+                if "utilization" in d:
+                    val, known = d["utilization"], blk.get("pct")
+                    pct = val * 100.0
+                    if val > 1.0 and isinstance(known, (int, float)) and abs(val - known) < abs(pct - known):
+                        pct = val      # 割合ではなく % で届いた（直前に測った値に近い方を採る）
+                    blk["pct"] = round(pct, 2)
+                if "reset" in d:
+                    blk["resets_at"] = d["reset"]
+            u["seen"] = now()
+            self._usage[slug] = u
+
+    def _seen_codex(self, slug: str, hdr: dict) -> None:
+        wins = []
+        for key in ("primary", "secondary"):
+            try:
+                pct = float(hdr[f"x-codex-{key}-used-percent"])
+                wm = int(float(hdr.get(f"x-codex-{key}-window-minutes") or 0))
+            except (KeyError, ValueError):
+                continue
+            ra = None
+            with contextlib.suppress(TypeError, ValueError):
+                ra = now() + float(hdr.get(f"x-codex-{key}-reset-after-seconds"))
+            if ra is None:
+                with contextlib.suppress(TypeError, ValueError):
+                    ra = float(hdr.get(f"x-codex-{key}-reset-at"))
+            label = ((f"{wm // 60}h window" if wm < 10080 else f"{wm // 1440}d window") if LANG == "en"
+                     else (f"{wm // 60}時間枠" if wm < 10080 else f"{wm // 1440}日枠")) if wm else key
+            wins.append({"key": key, "pct": pct, "window_minutes": wm, "resets_at": ra, "label": label})
+        if not wins:
+            return
+        with self._lock:
+            self._usage[slug] = {"windows": wins, "ts": now()}
+            due = now() - self._recorded.get(slug, 0.0) > 60
+            if due:
+                self._recorded[slug] = now()
+        if due:
+            record_limits(slug, {"windows": wins, "ts": now()})    # `mag limits` で見えるようにする
+
+    def limited(self, prov: str, slug: str, pool: str, hdr: dict) -> None:
+        """上流が 429 を返した。全体の枠かモデル別の枠かを見分けて、復帰まで外す。"""
+        wins = self._windows(hdr) if prov == "claude" else {}
+        full = [n for n, d in wins.items() if d.get("status") == "rejected" or d.get("at_limit")]
+        claim = (hdr.get(ORCH_RL_PREFIX + "representative-claim") or "").lower()
+        kind = next((k for k, n in (("five_hour", "5h"), ("seven_day", "7d")) if n in full),
+                    claim if claim in ("five_hour", "seven_day") else None)
+        reset = _when(hdr.get(ORCH_RL_PREFIX + "reset"))
+        if not reset:
+            with contextlib.suppress(TypeError, ValueError):
+                reset = now() + float(hdr.get("retry-after"))
+        u = self._usage.get(slug) or {}
+        if kind:
+            # アカウント全体の枠。その枠自身の更新時刻が分かればそれを使う
+            reset = _future((wins.get({"five_hour": "5h", "seven_day": "7d"}[kind]) or {}).get("reset")) or _future(reset)
+        elif pool and not any(_spent(u.get(k), 99.0) for k in ("five_hour", "seven_day")):
+            # モデル別の枠だけが尽きた。ほかのモデルの会話には、このアカウントを使い続ける
+            sc = next((x for x in u.get("scoped") or [] if x.get("model") == pool), {})
+            own = next((wins[n].get("reset") for n in full if n not in ("5h", "7d")), None)
+            until = _future(own) or _future(reset) or _future(sc.get("resets_at")) or now() + ORCH_HOLD_UNKNOWN
+            self.hold(slug, pool, until - now(), "429")
+            with self._lock:
+                self.reprobe.add(slug)
+            self.wake.set()
+            return
+        reset = _future(reset)
+        if reset and reset - now() > 120:
+            set_cooldown(slug, kind, reset)
+            log(f"server: {slug} は上限に達しました（{kind or '429'}）。{fmt_when(reset)} まで外します")
+            self.invalidate()
+        else:
+            self.hold(slug, "", (reset - now()) if reset else ORCH_HOLD_UNKNOWN, "429")
+        with self._lock:
+            self.reprobe.add(slug)
+        self.wake.set()
+
+    # ── 残量の取り直し（Claude の usage API） ──
+    def refresh(self, slug: str) -> None:
+        self._asked[slug] = now()
+        try:
+            p = probe(slug)
+        except Exception as e:
+            log(f"server: {slug} の残量を取得できません ({type(e).__name__})")
+            return
+        with self._lock:
+            old = self._usage.get(slug) or {}
+            if p.get("ok"):
+                self._usage[slug] = {"ok": True, "five_hour": p.get("five_hour"), "seven_day": p.get("seven_day"),
+                                     "scoped": p.get("scoped") or [], "metered": p.get("metered") or {},
+                                     "ts": now()}
+            elif p.get("dead"):
+                self._usage[slug] = {**old, "dead": True, "error": p.get("error"), "ts": now()}
+
+    def poll(self) -> None:
+        accs = accounts()
+        threads = [threading.Thread(target=self.refresh, args=(a["slug"],), daemon=True)
+                   for a in accs if provider_of(a) == "claude"]
+        for t in threads:
+            t.start()
+        deadline = now() + 40.0
+        for t in threads:
+            t.join(max(0.0, deadline - now()))
+        known = {a["slug"] for a in accs}
+        with self._lock:
+            for slug in [s for s in self._usage if s not in known]:
+                self._usage.pop(slug, None)
+        self.save()
+
+    def save(self) -> None:
+        with self._lock:
+            snap = json.loads(json.dumps(self._usage, default=float))
+        with contextlib.suppress(OSError):
+            write_json(ORCH_USAGE_PATH, snap)
+
+    def tick(self, interval: float) -> None:
+        """サーバーの周回ごとに呼ぶ。必要な分だけ残量を取り直す。"""
+        if now() - self._polled >= interval:
+            self._polled = now()
+            clear_expired_cooldowns()
+            self.poll()
+            return
+        with self._lock:
+            todo = set(self.reprobe)
+            self.reprobe.clear()
+            # 使っている最中で上限が近いアカウントは、短い間隔で見直す
+            for (prov, _pool), slug in self._paying.items():
+                u = self._usage.get(slug) or {}
+                if (prov == "claude" and now() - self._used.get(slug, 0.0) < 300
+                        and now() - (u.get("ts") or 0) > 60
+                        and any(_spent(b, 80.0) for b in [u.get("five_hour"), u.get("seven_day"),
+                                                          *(u.get("scoped") or [])])):
+                    todo.add(slug)
+        known = {a["slug"] for a in self.view()["accounts"] if provider_of(a) == "claude"}
+        # 登録したばかりで残量をまだ知らないアカウント
+        todo |= {s for s in known if s not in self._usage and now() - self._asked.get(s, 0.0) > 60}
+        for slug in todo & known:
+            self.refresh(slug)
+        if todo:
+            self.save()
+
+
+def server_select(slug: str, reason: str = "") -> bool:
+    """サーバーでの `mag use`: ログインは動かさず、優先して使うアカウントとして記録する。"""
+    acct = find_account(slug) or {}
+    prov = provider_of(acct) if acct else "claude"
+    getter = {"codex": codex_stored_auth, "antigravity": agy_stored_auth}.get(prov, stored_oauth)
+    if not acct or not getter(slug):
+        print(T(f"✗ {display(acct) if acct else slug}: no stored credential",
+                f"✗ {display(acct) if acct else slug}: 認証情報がありません"), file=sys.stderr)
+        return False
+    set_current(prov, slug, manual=(reason == "manual"))
+    log(f"select[{prov}]: {slug} {reason}")
+    return True
+
+
+def server_banner(prov: str) -> str:
+    return T("server: an account is chosen for every request — soonest weekly reset first"
+             + (", model windows (7d/…) chosen separately" if prov == "claude" else ""),
+             "サーバー: リクエストごとに枠を選びます — 週次の更新が近い順"
+             + ("、モデル別の枠（7d/…）は別に選びます" if prov == "claude" else ""))
+
+
+def paying_tags(prov: str, slug: str) -> str:
+    """モデル別の枠（Fable など）を、いまこのアカウントから使っている印。"""
+    if not server_enabled():
+        return ""
+    pools = [pool for pool, s in ((state().get("paying") or {}).get(prov) or {}).items() if pool and s == slug]
+    lent = (find_account(slug) or {}).get("lent")
+    return "".join(f"  \033[35m◆ {p}\033[0m" for p in sorted(pools)) + (
+        T(f"  \033[2m↔ lent by {lent}\033[0m", f"  \033[2m↔ {lent} から借用\033[0m") if lent else "")
+
+
+# ── サーバー本体 ──
+def server_run_cli(req: dict) -> tuple[int, dict]:
+    """クライアントが打った `mag …` を、サーバーの台帳に対して実行する。"""
+    argv = req.get("argv")
+    if (not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv)
+            or argv[0] not in SERVER_CLI):
+        return 400, {"error": "this command cannot be run on the server"}
+    env = {**os.environ, "MAGAZINE_SERVER_EXEC": "1", "MAGAZINE_NO_UPDATE_CHECK": "1",
+           "PYTHONIOENCODING": "utf-8"}
+    if req.get("lang") in ("en", "ja"):
+        env["MAGAZINE_LANG"] = req["lang"]
+    try:
+        r = subprocess.run([sys.executable, os.path.realpath(__file__), *argv],
+                           input=str(req.get("stdin") or ""), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=SERVER_CLI_TIMEOUT, env=env)
+    except subprocess.TimeoutExpired:
+        return 200, {"rc": 124, "stdout": "", "stderr": "✗ the command timed out on the server\n"}
+    except OSError as e:
+        return 200, {"rc": 127, "stdout": "", "stderr": f"✗ {e}\n"}
+    return 200, {"rc": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
+
+
+class MagServer(RelayServer):
+    """magazine server。鍵を持つクライアントの会話リクエストを、選んだアカウントの認証で上流へ送る。
+
+    /claude/…  → api.anthropic.com（POST /v1/messages… だけ）
+    /codex/…   → chatgpt.com（/backend-api/codex/… だけ。WebSocket も通す）
+    /_magazine/… → 台帳の操作（CLI の実行）と Antigravity の認証の受け渡し
+    """
+
+    MAX_CONNECTIONS = 256
+
+    def __init__(self, host: str, port: int, orch: Orchestrator | None = None):
+        super().__init__(port)
+        self.host = host
+        self.orch = orch or Orchestrator()
+        self.conns = set()
+        self._conns_lock = threading.Lock()
+        self._key = (0.0, None)
+
+    def server_ctx(self):
+        return None                # TLS は使わない（ssh のトンネルか、信頼できる網の中で使う）
+
+    def start(self) -> None:
+        with contextlib.suppress(Exception):
+            import resource        # 接続 1 本が上流も含め数個の FD を使う
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            want = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
+            if soft < want:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+        super().start()
+        threading.Thread(target=self._loop, name="mag-server-loop", daemon=True).start()
+
+    def _loop(self) -> None:
+        while self.alive():
+            try:
+                self.orch.tick(float(config().get("server_usage_interval") or 300))
+                self.sweep()
+            except Exception as e:
+                log(f"server: 周回処理エラー: {type(e).__name__}: {e}")
+            self.orch.wake.wait(1.0)
+            self.orch.wake.clear()
+
+    def sweep(self) -> None:
+        """Codex の会話は WebSocket 1 本で続く。使うアカウントが変わったら、静かな接続を閉じて張り直させる。"""
+        with self._conns_lock:
+            conns = list(self.conns)
+        if not conns:
+            return
+        order = self.orch.candidates("codex")
+        for c in conns:
+            if order and c.slug != order[0] and now() - c.last >= CODEX_IDLE_CLOSE:
+                log(f"server(codex): 枠の持ち主が変わったので接続を張り直させます（{c.slug} → {order[0]}）")
+                c.close()
+
+    def authorized(self, hdr: dict) -> bool:
+        at, key = self._key
+        if key is None or now() - at > 5.0:
+            key = server_key()
+            self._key = (now(), key)
+        got = hdr.get("x-magazine-key") or ""
+        auth = hdr.get("authorization", "")
+        if not got and auth.lower().startswith("bearer "):
+            got = auth[7:].strip()
+        return bool(key) and hmac.compare_digest(got.encode("utf-8", "replace"), key.encode("utf-8"))
+
+    def _handle(self, client, addr) -> None:
+        ups = Upstreams()
+        buf = b""
+        try:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            while True:
+                client.settimeout(SERVER_IO)
+                head, buf = _recv_head(client, buf)
+                if not head:
+                    return
+                method, target, hdr, lines = http_parse_head(head)
+                path = target.split("?", 1)[0]
+                if path == SERVER_PREFIX + "/health":
+                    http_reply(client, 200, {"magazine": VERSION, "server": True})
+                    continue
+                if not self.authorized(hdr):
+                    http_reply(client, 401, {"error": "bad or missing magazine key"},
+                               extra=("X-Magazine-Fallback: unauthorized",), close=True)
+                    return
+                if "upgrade" in hdr.get("connection", "").lower():
+                    self.upgrade(client, method, target, lines, buf)
+                    return
+                if hdr.get("expect", "").lower() == "100-continue":
+                    client.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+                body, buf = http_read_body(client, buf, hdr)
+                if path.startswith(SERVER_PREFIX + "/"):
+                    self.api(client, method, path, body)
+                elif target.startswith("/claude/"):
+                    self.proxy(client, ups, "claude", method, target[len("/claude"):], lines, body)
+                elif target.startswith("/codex/"):
+                    self.proxy(client, ups, "codex", method, target[len("/codex"):], lines, body)
+                else:
+                    http_reply(client, 404, {"error": "unknown path"},
+                               extra=("X-Magazine-Fallback: not-served",))
+        except (OSError, EOFError, ValueError):
+            pass
+        except Exception as e:
+            log(f"server: 接続処理エラー: {type(e).__name__}: {e}")
+        finally:
+            ups.close()
+            _relay_close(client)
+
+    def _swap(self, prov: str, pick: dict, body_len: int | None) -> dict:
+        host = RELAY_HOST if prov == "claude" else CODEX_UPSTREAM
+        swap = {"host": f"Host: {host}", "authorization": f"Authorization: Bearer {pick['token']}"}
+        if prov == "codex":
+            swap["chatgpt-account-id"] = f"ChatGPT-Account-Id: {pick['account_id']}"
+        if body_len is not None:   # 本文を読み切ってから送る通常のリクエスト
+            swap.update({"content-length": f"Content-Length: {body_len}", "transfer-encoding": None,
+                         "expect": None, "connection": None, "proxy-connection": None, "keep-alive": None})
+        return swap
+
+    def _mark(self, rhead: bytes, pick: dict) -> bytes:
+        """応答に「どのアカウントの枠で送ったか」を足す（クライアント側の中継が読んで取り除く）。"""
+        extra = [f"X-Magazine-Account: {urllib.parse.quote(self.orch.label(pick['slug']))}"]
+        if pick["pool"]:
+            extra.append(f"X-Magazine-Pool: {urllib.parse.quote(pick['pool'])}")
+        return rhead[:-2] + ("\r\n".join(extra) + "\r\n\r\n").encode("latin-1")
+
+    def proxy(self, client, ups: Upstreams, prov: str, method: str, target: str, lines: list, body: bytes) -> None:
+        served = (method == "POST" and target.startswith(RELAY_SWAP_PREFIX)) if prov == "claude" \
+            else target.startswith(CODEX_RELAY_PREFIX + "/")
+        if not served:
+            http_reply(client, 404, {"error": "only conversation requests are served"},
+                       extra=("X-Magazine-Fallback: not-served",))
+            return
+        model = body_model(body) if prov == "claude" else None
+        tried, refused = [], []
+        while True:
+            pick = self.orch.pick(prov, model, exclude=tried)
+            if not pick:
+                http_reply(client, 503, {"error": "no usable account",
+                                         "tried": [self.orch.label(s) for s in tried]},
+                           extra=("X-Magazine-Fallback: no-account",))
+                return
+            tried.append(pick["slug"])
+            head = http_rewrite_head(f"{method} {target} HTTP/1.1", lines, self._swap(prov, pick, len(body)),
+                                     drop=("x-magazine-",))
+            try:
+                sock, rhead, status, rhdr, rbuf = http_exchange(
+                    ups, prov, lambda: server_connect_upstream(prov), head, body)
+            except (OSError, EOFError, ValueError) as e:
+                log(f"server: 上流に届きません ({prov}: {type(e).__name__})")
+                http_reply(client, 503, {"error": "upstream unreachable"},
+                           extra=("X-Magazine-Fallback: upstream",))
+                return
+            why = self.orch.observe(prov, pick, status, rhdr)
+            if why:
+                # この応答は捨てて、同じリクエストを次のアカウントで送り直す
+                reuse, framed, rbuf = http_relay_body(sock, _Sink(), rbuf, method, status, rhdr)
+                if not reuse or not framed or rbuf:
+                    ups.drop(prov)
+                if why == "403":
+                    refused.append(pick["slug"])
+                log(f"server: {pick['slug']} が {why} を返したので、次のアカウントで送り直します")
+                continue
+            if status < 400:
+                for slug in refused:   # ほかのアカウントでは通った = そのアカウント側の問題
+                    self.orch.hold(slug, "", ORCH_HOLD_AUTH, "403")
+            client.sendall(self._mark(rhead, pick))
+            reuse, framed, rbuf = http_relay_body(sock, client, rbuf, method, status, rhdr)
+            if not reuse or not framed or rbuf:
+                ups.drop(prov)
+            if not framed:
+                raise EOFError     # 長さの無い応答は、閉じることで終わりを伝える
+            return
+
+    def upgrade(self, client, method: str, target: str, lines: list, buf: bytes) -> None:
+        """WebSocket（Codex の会話）。繋ぐ時点のアカウントで張り、あとは両方向へそのまま流す。"""
+        if not target.startswith("/codex" + CODEX_RELAY_PREFIX + "/"):
+            http_reply(client, 404, {"error": "only Codex conversations can be upgraded"},
+                       extra=("X-Magazine-Fallback: not-served",), close=True)
+            return
+        target = target[len("/codex"):]
+        tried = []
+        up = conn = None
+        try:
+            while True:
+                pick = self.orch.pick("codex", None, exclude=tried)
+                if not pick:
+                    http_reply(client, 503, {"error": "no usable account"},
+                               extra=("X-Magazine-Fallback: no-account",), close=True)
+                    return
+                tried.append(pick["slug"])
+                try:
+                    up = server_connect_upstream("codex")
+                    up.sendall(http_rewrite_head(f"{method} {target} HTTP/1.1", lines,
+                                                 self._swap("codex", pick, None), drop=("x-magazine-",)))
+                    rhead, status, rhdr, rbuf = http_read_response(up)
+                except (OSError, EOFError, ValueError):
+                    http_reply(client, 503, {"error": "upstream unreachable"},
+                               extra=("X-Magazine-Fallback: upstream",), close=True)
+                    return
+                if not self.orch.observe("codex", pick, status, rhdr):
+                    break
+                _relay_close(up)
+                up = None
+            client.sendall(self._mark(rhead, pick))
+            if status != 101:      # 切り替わらなかった: ふつうの応答として返して終わる
+                http_relay_body(up, client, rbuf, method, status, rhdr)
+                return
+            conn = CodexConn(client, up)
+            conn.slug, conn.used = pick["slug"], True
+            with self._conns_lock:
+                self.conns.add(conn)
+            client.settimeout(None)
+            up.settimeout(None)
+            if rbuf:
+                client.sendall(rbuf)
+            if buf:
+                up.sendall(buf)
+            back = threading.Thread(target=codex_back_pipe, args=(up, client, conn, None), daemon=True)
+            back.start()
+            _pipe(client, up)
+            back.join(30)
+        finally:
+            if conn:
+                with self._conns_lock:
+                    self.conns.discard(conn)
+            _relay_close(up)
+
+    def api(self, client, method: str, path: str, body: bytes) -> None:
+        name = path[len(SERVER_PREFIX) + 1:]
+        try:
+            req = json.loads(body.decode("utf-8")) if body else {}
+        except ValueError:
+            req = None
+        if not isinstance(req, dict):
+            http_reply(client, 400, {"error": "the request body must be a JSON object"})
+        elif name == "info":
+            counts = {}
+            for a in self.orch.view()["accounts"]:
+                counts[provider_of(a)] = counts.get(provider_of(a), 0) + 1
+            http_reply(client, 200, {"magazine": VERSION, "accounts": counts})
+        elif name == "cli" and method == "POST":
+            status, payload = server_run_cli(req)
+            if (req.get("argv") or [""])[0] == "_register":
+                self.orch.credentials_changed()
+            else:
+                self.orch.invalidate()
+            http_reply(client, status, payload)
+        elif name == "agy" and method == "POST":
+            status, payload = self.agy(req)
+            http_reply(client, status, payload)
+        else:
+            http_reply(client, 404, {"error": "unknown path"})
+
+    def agy(self, req: dict) -> tuple[int, dict]:
+        """Antigravity には中継の入口が無い。使うアカウントのログインをクライアントへ渡す。"""
+        action = req.get("action")
+        if action == "credential":
+            pick = self.orch.pick("antigravity", str(req.get("model") or "") or None)
+            if not pick:
+                return 404, {"error": "no usable Antigravity account"}
+            return 200, {"slug": pick["slug"], "label": self.orch.label(pick["slug"]), "cred": pick["cred"]}
+        if action == "usage":
+            slug, wins = req.get("slug"), req.get("windows")
+            acct = find_account(slug) if isinstance(slug, str) else None
+            if not acct or provider_of(acct) != "antigravity" or not isinstance(wins, list):
+                return 400, {"error": "unknown account or malformed usage"}
+            try:
+                ts = float(req.get("ts") or now())
+            except (TypeError, ValueError):
+                ts = now()
+            record_limits(slug, {"windows": wins, "ts": ts})
+            self.orch.invalidate()
+            return 200, {"ok": True}
+        return 400, {"error": "unknown action"}
+
+
+def server_listening(timeout: float = 1.0) -> bool:
+    host, port = server_addr()
+    try:
+        with socket.create_connection(("127.0.0.1" if host in ("", "0.0.0.0") else host, port),
+                                      timeout=timeout) as c:
+            c.settimeout(timeout)
+            c.sendall(f"GET {SERVER_PREFIX}/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
+            _head, status, hdr, _buf = http_read_response(c)
+            return status == 200 and "x-magazine-server" in hdr
+    except (OSError, EOFError, ValueError):
+        return False
+
+
+def cmd_server(args) -> int:
+    """magazine server の on / off / status / run / key。"""
+    action = args.action or "status"
+    if action == "run":
+        if not server_enabled():
+            print(T("✗ the server is off — `mag server on` first", "✗ サーバーは無効です。先に `mag server on`"),
+                  file=sys.stderr)
+            return 1
+        if server_listening(0.3):
+            print(T("the server is already running", "サーバーはすでに動いています"))
+            return 0
+        srv = MagServer(*server_addr())
+        srv.start()
+        print(T(f"magazine server listening on {srv.host}:{srv.port} (Ctrl-C to stop)",
+                f"magazine server: {srv.host}:{srv.port} で待ち受け中（Ctrl-C で停止）"))
+        try:
+            while srv.alive():
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        srv.stop()
+        return 0
+    if action == "key":
+        key = server_key()
+        if getattr(args, "rotate", False) or not key:
+            if key:
+                print(T("# new key — connected machines must run `mag connect` again",
+                        "# 鍵を作り直しました — 接続中の PC は `mag connect` をやり直してください"), file=sys.stderr)
+            key = "mgz_" + secrets.token_urlsafe(32)
+            kc_write(SERVER_SERVICE, "server", {"key": key, "created_at": now()})
+        print(key)
+        return 0
+    if action == "off":
+        if not server_enabled():
+            print(T("the server is already off", "サーバーはすでに OFF です"))
+            return 0
+        with edit_state() as s:
+            s.setdefault("server", {})["enabled"] = False
+        relay_stop_if_unused("server", "mag server off")
+        print(T("✓ magazine server off. This machine switches accounts by itself again.",
+                "✓ magazine server OFF。この PC は従来どおり自分でアカウントを切り替えます。"))
+        return 0
+    if action == "on":
+        host = getattr(args, "bind", None) or server_conf().get("bind") or "127.0.0.1"
+        port = int(getattr(args, "port", None) or server_conf().get("port") or SERVER_DEFAULT_PORT)
+        key = server_key()
+        if not key:
+            key = "mgz_" + secrets.token_urlsafe(32)
+            kc_write(SERVER_SERVICE, "server", {"key": key, "created_at": now()})
+        with edit_state() as s:
+            s["server"] = {"enabled": True, "bind": host, "port": port}
+        err = None
+        if not server_listening():
+            os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+            err = relay_service_start()
+            until = time.monotonic() + RELAY_START_WAIT
+            while not err and not server_listening(0.3):
+                if time.monotonic() > until:
+                    err = T("the service started but is not listening; see the log", "サービスは起動しましたが待ち受けていません。ログを確認してください")
+                    break
+                time.sleep(0.2)
+        print(T(f"✓ magazine server on: {host}:{port}", f"✓ magazine server ON: {host}:{port}"))
+        if err:
+            print(T(f"  ⚠ not running in the background ({err}). Keep `mag server run` running yourself.",
+                    f"  ⚠ 常駐できていません（{err}）。`mag server run` を自分で動かし続けてください。"), file=sys.stderr)
+        loopback = host in ("127.0.0.1", "localhost")
+        print(T("  On each machine that should use these accounts:", "  アカウントを使う PC ごとに:"))
+        print(f"    mag connect ssh://<{T('this host', 'この PC の ssh 名')}>" + (f" --server-port {port}" if port != SERVER_DEFAULT_PORT else "")
+              + f" --key {key}")
+        if not loopback:
+            print(f"    mag connect http://<{T('this host', 'この PC')}>:{port} --key {key}")
+            print(T("  ⚠ Plain HTTP: prompts and the key cross the network unencrypted. Use it only on a network"
+                    " you trust (VPN); ssh:// needs no open port.",
+                    "  ⚠ 平文の HTTP です。会話の中身と鍵が暗号化されずに流れます。信頼できる網（VPN）の中だけで"
+                    "使ってください。ssh:// ならポートを開ける必要はありません。"))
+        print(T("  Register accounts with `mag login PROVIDER ALIAS` (here, or from a connected machine).",
+                "  アカウントの登録は `mag login PROVIDER ALIAS`（ここでも、接続した PC からでも）。"))
+        return 0 if not err else 1
+    # status
+    on = server_enabled()
+    host, port = server_addr()
+    print(T(f"magazine server: {'on' if on else 'off'}", f"magazine server: {'ON' if on else 'OFF'}"))
+    rc = 0
+    if on:
+        up, key = server_listening(), server_key()
+        rc |= int(not (up and key))
+        print(T(f"  listening: {'yes' if up else 'NO — `mag server on` (or keep `mag server run` running)'} ({host}:{port})",
+                f"  待ち受け: {'OK' if up else 'なし — `mag server on`（または `mag server run` を動かす）'} ({host}:{port})"))
+        print(T(f"  key: {'set' if key else 'missing — `mag server key`'}"
+                + (f" (fingerprint {hashlib.sha256(key.encode()).hexdigest()[:8]})" if key else ""),
+                f"  鍵: {'あり' if key else 'なし — `mag server key`'}"
+                + (f"（指紋 {hashlib.sha256(key.encode()).hexdigest()[:8]}）" if key else "")))
+        paying = state().get("paying") or {}
+        for prov in ("claude", "codex", "antigravity"):
+            n = len(accounts_of(prov))
+            if not n:
+                continue
+            now_on = ", ".join(f"{pool or T('all models', '全体')}: {label_of(slug)}"
+                               for pool, slug in sorted((paying.get(prov) or {}).items()) if find_account(slug))
+            print(f"  {prov}: {n}" + (T(f"   in use — {now_on}", f"   使用中 — {now_on}") if now_on else ""))
+    if rem := remote_conf():
+        up = remote_health(remote_link())
+        rc |= int(not up)
+        print(T(f"connected to: {rem['url']} ({'reachable' if up else 'NOT reachable'})",
+                f"接続先: {rem['url']}（{'到達可' if up else '届きません'}）"))
+    return rc
+
+
+# ── クライアント側: サーバーへの接続 ──
+class RemoteError(Exception):
+    pass
+
+
+_REMOTE_KEY = [0.0, None]
+
+
+def remote_key() -> str:
+    """接続先の鍵（キーチェーンを毎回引かないよう、少しの間だけ覚えておく）。"""
+    if _REMOTE_KEY[1] is None or now() - _REMOTE_KEY[0] > 30.0:
+        _REMOTE_KEY[:] = [now(), (kc_read(SERVER_SERVICE, "client") or {}).get("key") or ""]
+    return _REMOTE_KEY[1]
+
+
+class RemoteLink:
+    """接続先の magazine server（行き先と鍵）。"""
+
+    _down_until = 0.0              # 届かなかった直後は試さずに直接送る（全接続で共有）
+    _warned = {}
+
+    def __init__(self, conf: dict, key: str):
+        self.url = conf.get("url") or ""
+        u = urllib.parse.urlparse(self.url)
+        if u.scheme == "ssh":      # ssh のトンネルの手元側へ繋ぐ
+            self.tls, self.host, self.base = False, "127.0.0.1", ""
+            self.port = int(conf.get("tunnel_port") or SERVER_TUNNEL_PORT)
+        else:
+            self.tls = u.scheme == "https"
+            self.host = u.hostname or ""
+            self.port = u.port or (443 if self.tls else 80)
+            self.base = u.path.rstrip("/")
+        self.hostport = self.host if self.port == (443 if self.tls else 80) else f"{self.host}:{self.port}"
+        self.key = key or ""
+
+    def connect(self, timeout: float = 10.0):
+        raw = socket.create_connection((self.host, self.port), timeout=timeout)
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if self.tls:
+            return tls_wrap(raw, self.host)
+        raw.settimeout(SERVER_IO)
+        return raw
+
+    def available(self) -> bool:
+        return now() >= RemoteLink._down_until
+
+    def fallback(self, why: str, hold: float = 0.0) -> None:
+        """サーバーを使えなかった。この PC のログインの枠で送ることを（たまに）知らせる。"""
+        if hold:
+            RemoteLink._down_until = now() + hold
+        if now() - RemoteLink._warned.get(why, 0.0) > 3600:
+            RemoteLink._warned[why] = now()
+            log(f"remote: サーバーを使えないため、この PC のログインの枠で送信します ({why})")
+            notify("🔫 claude-magazine", T(f"magazine server unavailable ({why}); using this machine's own sign-in",
+                                           f"magazine server を使えないため、この PC のログインの枠で送信しています（{why}）"))
+
+    def request(self, method: str, path: str, payload=None, timeout: float = 30.0) -> tuple[int, dict, bytes]:
+        """サーバーの API を 1 回呼ぶ。(状態, ヘッダー, 本文)"""
+        body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+        head = [f"{method} {self.base}{path} HTTP/1.1", f"Host: {self.hostport}",
+                f"Authorization: Bearer {self.key}", "Connection: close"]
+        if payload is not None:
+            head += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
+        sock = self.connect(min(timeout, 10.0))
+        try:
+            sock.settimeout(timeout)
+            sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + body)
+            _rhead, status, rhdr, rbuf = http_read_response(sock)
+            if "chunked" in rhdr.get("transfer-encoding", "").lower() or rhdr.get("content-length") is not None:
+                data, _rest = http_read_body(sock, rbuf, rhdr)
+            else:
+                data = bytearray(rbuf)
+                while chunk := sock.recv(65536):
+                    data += chunk
+            return status, rhdr, bytes(data)
+        finally:
+            _relay_close(sock)
+
+
+def remote_link() -> RemoteLink:
+    return RemoteLink(remote_conf() or {}, remote_key())
+
+
+def remote_health(link: RemoteLink, timeout: float = 2.0) -> bool:
+    try:
+        status, hdr, _body = link.request("GET", SERVER_PREFIX + "/health", None, timeout)
+        return status == 200 and "x-magazine-server" in hdr
+    except (OSError, EOFError, ValueError):
+        return False
+
+
+_REMOTE_PAYING = {}
+
+
+def remote_note_paying(prov: str, label: str, pool: str) -> None:
+    """サーバーが選んだアカウントを控える（statusLine の表示用）。変わったときだけ書く。"""
+    if not label or _REMOTE_PAYING.get((prov, pool)) == label:
+        return
+    _REMOTE_PAYING[(prov, pool)] = label
+    with contextlib.suppress(Exception):
+        with edit_state() as s:
+            s.setdefault("remote_paying", {}).setdefault(prov, {})[pool] = {"label": label, "at": now()}
+
+
+# ── クライアント側: 中継の経路（会話だけをサーバーへ、ほかは直接） ──
+def remote_send(client, ups: Upstreams, link: RemoteLink, prov: str, method: str, target: str,
+                lines: list, body: bytes, length: str | None) -> bool:
+    """会話リクエストをサーバーへ送り、応答をそのまま返す。
+
+    False を返すのは、サーバーを使えず、クライアントへまだ何も返していないとき
+    （呼び出し側が、この PC のログインで直接送り直す）。
+    """
+    head = http_rewrite_head(f"{method} {link.base}/{prov}{target} HTTP/1.1", lines,
+                             {"host": f"Host: {link.hostport}", "authorization": f"Authorization: Bearer {link.key}",
+                              "content-length": length, "transfer-encoding": None, "expect": None})
+    try:
+        sock, rhead, status, rhdr, rbuf = http_exchange(ups, "server", link.connect, head, body)
+    except (OSError, EOFError, ValueError) as e:
+        link.fallback(T("cannot reach it", "届きません") + f": {type(e).__name__}", hold=REMOTE_DOWN_HOLD)
+        return False
+    label = rhdr.get("x-magazine-account")
+    if not label:
+        # サーバー自身の返事（使える枠が無い・鍵が違う）か、途中の機器の返事
+        try:
+            reuse, framed, rbuf = http_relay_body(sock, _Sink(), rbuf, method, status, rhdr)
+        except (OSError, EOFError, ValueError):
+            reuse = False
+        if not reuse or not framed or rbuf:
+            ups.drop("server")
+        why = rhdr.get("x-magazine-fallback") or f"HTTP {status}"
+        link.fallback(why, hold=60.0 if why == "unauthorized" else 0.0)
+        return False
+    remote_note_paying(prov, urllib.parse.unquote(label), urllib.parse.unquote(rhdr.get("x-magazine-pool") or ""))
+    client.sendall(http_strip_headers(rhead, "x-magazine-"))
+    reuse, framed, rbuf = http_relay_body(sock, client, rbuf, method, status, rhdr)
+    if not reuse or not framed or rbuf:
+        ups.drop("server")
+    if not framed:
+        raise EOFError
+    return True
+
+
+def remote_upgrade(client, buf: bytes, prov: str, link: RemoteLink | None, first: str, target: str,
+                   lines: list, host: str, connect_direct) -> None:
+    """WebSocket への切り替え。サーバー経由で張れなければ、直接張る。以後は両方向へそのまま流す。"""
+    up = None
+    try:
+        if link is not None and link.available():
+            try:
+                up = link.connect()
+                up.sendall(http_rewrite_head(f"{first.split(' ', 1)[0]} {link.base}/{prov}{target} HTTP/1.1", lines,
+                                             {"host": f"Host: {link.hostport}",
+                                              "authorization": f"Authorization: Bearer {link.key}"}))
+                rhead, status, rhdr, rbuf = http_read_response(up)
+                if status == 101 and rhdr.get("x-magazine-account"):
+                    remote_note_paying(prov, urllib.parse.unquote(rhdr["x-magazine-account"]), "")
+                    client.sendall(http_strip_headers(rhead, "x-magazine-") + rbuf)
+                else:
+                    link.fallback(rhdr.get("x-magazine-fallback") or f"HTTP {status}")
+                    _relay_close(up)
+                    up = None
+            except (OSError, EOFError, ValueError) as e:
+                link.fallback(T("cannot reach it", "届きません") + f": {type(e).__name__}", hold=REMOTE_DOWN_HOLD)
+                _relay_close(up)
+                up = None
+        if up is None:
+            up = connect_direct()
+            up.sendall(http_rewrite_head(first, lines, {"host": f"Host: {host}"}))
+        up.settimeout(None)
+        if buf:
+            up.sendall(buf)
+        back = threading.Thread(target=_pipe, args=(up, client), daemon=True)
+        back.start()
+        _pipe(client, up)
+        back.join(30)
+    finally:
+        _relay_close(up)
+
+
+def remote_relay_loop(client, buf: bytes, prov: str, is_live, connect_direct) -> None:
+    """magazine server に繋いでいるときの中継。リクエストを 1 件ずつ読んで行き先を決める。
+
+    この PC のログインで送られた会話リクエストだけをサーバーへ回す（サーバーが枠を選ぶ）。
+    それ以外、またはサーバーを使えないときは、元の宛先へそのまま送る。
+    """
+    ups = Upstreams()
+    host = RELAY_HOST if prov == "claude" else CODEX_UPSTREAM
+    link, seen = None, None
+    try:
+        while True:
+            head, buf = _recv_head(client, buf)
+            if head is None:
+                return
+            # 接続は長く使い回される。その間に接続先や鍵が変わっても、次のリクエストから従う
+            conf, key = remote_conf(), remote_key()
+            if (conf, key) != seen:
+                seen = (conf, key)
+                link = RemoteLink(conf, key) if conf else None
+                ups.drop("server")
+            method, target, hdr, lines = http_parse_head(head)
+            bearer = hdr.get("authorization", "")
+            bearer = bearer[7:] if bearer.lower().startswith("bearer ") else None
+            mine = (method == "POST" and target.startswith(RELAY_SWAP_PREFIX)) if prov == "claude" \
+                else target.startswith(CODEX_RELAY_PREFIX + "/")
+            swap = bool(mine and bearer and link and link.key and is_live(bearer))
+            first = f"{method} {target} HTTP/1.1"
+            if "upgrade" in hdr.get("connection", "").lower():
+                remote_upgrade(client, buf, prov, link if swap else None, first, target, lines, host, connect_direct)
+                return
+            if hdr.get("expect", "").lower() == "100-continue":
+                client.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+            framed_request = "content-length" in hdr or "transfer-encoding" in hdr
+            body, buf = http_read_body(client, buf, hdr)
+            length = f"Content-Length: {len(body)}" if framed_request else None
+            if swap and link.available() and remote_send(client, ups, link, prov, method, target, lines, body, length):
+                continue
+            direct = http_rewrite_head(first, lines, {"host": f"Host: {host}", "content-length": length,
+                                                      "transfer-encoding": None, "expect": None})
+            sock, rhead, status, rhdr, rbuf = http_exchange(ups, "direct", connect_direct, direct, body)
+            client.sendall(rhead)
+            reuse, framed, rbuf = http_relay_body(sock, client, rbuf, method, status, rhdr)
+            if not reuse or not framed or rbuf:
+                ups.drop("direct")
+            if not framed:
+                return
+    except (OSError, EOFError, ValueError):
+        pass
+    finally:
+        ups.close()
+
+
+# ── クライアント側: ssh のトンネル ──
+_TUNNEL = {"proc": None, "cmd": None, "tried": 0.0, "started": 0.0, "quiet": False}
+
+
+def tunnel_command(conf: dict | None) -> list | None:
+    """ssh:// で繋ぐ設定なら、トンネルを張る ssh のコマンド。"""
+    conf = conf or {}
+    u = urllib.parse.urlparse(conf.get("url") or "")
+    if u.scheme != "ssh" or not u.hostname:
+        return None
+    dest = (f"{u.username}@" if u.username else "") + u.hostname
+    local = int(conf.get("tunnel_port") or SERVER_TUNNEL_PORT)
+    far = int(conf.get("server_port") or SERVER_DEFAULT_PORT)
+    return (["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+             "-L", f"127.0.0.1:{local}:localhost:{far}"]
+            + (["-p", str(u.port)] if u.port else []) + [dest])
+
+
+def tunnel_stop() -> None:
+    proc, _TUNNEL["proc"] = _TUNNEL["proc"], None
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def tunnel_supervise() -> None:
+    """中継サービスの周回ごとに呼ぶ。トンネルが要るなら張り、落ちていたら張り直す。"""
+    cmd = tunnel_command(remote_conf())
+    proc = _TUNNEL["proc"]
+    if proc is not None and (proc.poll() is not None or cmd != _TUNNEL["cmd"]):
+        # すぐ落ちた（接続先に届かない・認証できない）なら、次は間隔を空ける
+        _TUNNEL["quiet"] = now() - _TUNNEL["started"] < 30
+        tunnel_stop()
+        proc = None
+    if cmd is None or proc is not None or now() - _TUNNEL["tried"] < (30 if _TUNNEL["quiet"] else 3):
+        return
+    _TUNNEL["tried"] = now()
+    if remote_health(remote_link(), 1.0):
+        return                     # 別のプロセスが張ったトンネルが生きている
+    try:
+        _TUNNEL["proc"] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+    except OSError as e:
+        log(f"tunnel: ssh を起動できません ({e})")
+        _TUNNEL["quiet"] = True
+        return
+    _TUNNEL.update({"cmd": cmd, "started": now()})
+    if not _TUNNEL["quiet"]:
+        log(f"tunnel: {cmd[-1]} へ ssh のトンネルを張ります")
+
+
+def remote_wait(link: RemoteLink, timeout: float = 20.0) -> str | None:
+    """サーバーに届くのを待つ。届かない理由を返す。
+
+    ssh 経由で、常駐のトンネルがまだ無ければ、このコマンドの間だけ自分で張る。
+    """
+    if remote_health(link):
+        return None
+    cmd = tunnel_command(remote_conf())
+    if cmd is None:
+        return T(f"no answer from {link.url}", f"{link.url} から応答がありません")
+    import atexit
+    proc, spawned = None, 0
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        if proc is None or proc.poll() is not None:
+            if spawned >= 3:
+                break
+            spawned += 1
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.PIPE)
+            except OSError as e:
+                return f"ssh: {e}"
+            atexit.register(lambda p=proc: p.poll() is None and p.terminate())
+        time.sleep(0.3)
+        if remote_health(link, 1.0):
+            return None
+    detail = ""
+    if proc is not None and proc.poll() is not None:
+        with contextlib.suppress(Exception):
+            detail = (proc.stderr.read() or b"").decode(errors="replace").strip().splitlines()[-1]
+    return T(f"could not reach the server through {cmd[-1]}" + (f" ({detail})" if detail else
+             " — is `mag server on` done there?"),
+             f"{cmd[-1]} 経由でサーバーに届きません" + (f"（{detail}）" if detail else
+             " — 接続先で `mag server on` は済んでいますか"))
+
+
+# ── クライアント側: コマンド ──
+def remote_cli(argv: list, stdin: str | None = None) -> int:
+    """`mag …` をサーバーで実行し、結果をそのまま表示する。"""
+    link = remote_link()
+    try:
+        if err := remote_wait(link):
+            raise RemoteError(err)
+        status, _hdr, body = link.request("POST", SERVER_PREFIX + "/cli",
+                                          {"argv": argv, "lang": LANG, "stdin": stdin},
+                                          timeout=SERVER_CLI_TIMEOUT + 20)
+        data = json.loads(body.decode("utf-8")) if body else {}
+    except (RemoteError, OSError, EOFError, ValueError) as e:
+        print(T(f"✗ magazine server ({link.url}): {e}", f"✗ magazine server（{link.url}）: {e}"), file=sys.stderr)
+        return 1
+    if status != 200 or not isinstance(data, dict):
+        why = (data.get("error") if isinstance(data, dict) else None) or f"HTTP {status}"
+        if status == 401:
+            why = T("the server rejected the key — run `mag connect` again",
+                    "サーバーが鍵を受け付けませんでした — `mag connect` をやり直してください")
+        print(T(f"✗ magazine server ({link.url}): {why}", f"✗ magazine server（{link.url}）: {why}"), file=sys.stderr)
+        return 1
+    sys.stdout.write(data.get("stdout") or "")
+    sys.stderr.write(data.get("stderr") or "")
+    return int(data.get("rc") or 0)
+
+
+def remote_own_login_hint(prov: str, alias: str) -> str:
+    return T(f"✗ connected to a magazine server: register with `mag login {prov} {alias}`.\n"
+             f"  The server needs a sign-in of its own; sharing the one this machine uses would sign both out"
+             f" (refresh tokens are single-use).",
+             f"✗ magazine server に接続中です。登録は `mag login {prov} {alias}` で行ってください。\n"
+             f"  サーバーには専用のログインが必要です。この PC が使っているログインを共有すると、"
+             f"両方がログアウトされます（refresh token が使い捨てのため）。")
+
+
+def cmd_register_stdin() -> int:
+    """（内部）標準入力で渡されたログイン結果を登録する。サーバーがクライアントの代わりに実行する。"""
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        req = None
+    if not isinstance(req, dict) or req.get("provider") not in ("claude", "codex", "antigravity"):
+        print("✗ malformed registration request", file=sys.stderr)
+        return 2
+    prov, alias = req["provider"], str(req.get("alias") or "").strip()
+    if req.get("check"):
+        return login_precheck(prov, alias)
+    cred, ident = req.get("cred"), req.get("ident")
+    if req.get("unlend"):
+        return lend_withdraw(prov, ident if isinstance(ident, dict) else {})
+    if req.get("lent"):
+        if prov == "antigravity" or not isinstance(cred, dict) or not isinstance(ident, dict) or not ident.get("email"):
+            print("✗ malformed registration request", file=sys.stderr)
+            return 2
+        return lend_register(prov, alias, cred, ident, str(req["lent"]))
+    if not alias or not isinstance(cred, dict) or not isinstance(ident, dict) or not ident.get("email"):
+        print("✗ malformed registration request", file=sys.stderr)
+        return 2
+    if err := alias_reserved_error(alias):
+        print(f"✗ {err}", file=sys.stderr)
+        return 1
+    return login_register(prov, alias, cred, ident)
+
+
+# ── この PC のログインをサーバーへ貸す ──
+# この PC のアプリが使っているログインは、サーバーへ移せない（更新用のトークンは使い捨てで、
+# 持ち主を 2 人にすると片方が失効する）。代わりに、有効期限つきのアクセストークンだけを
+# サーバーへ渡す。更新するのはこれまでどおりこの PC のアプリで、更新されるたびに渡し直す。
+# サーバーは、そのアカウントの自前のログインを持っていない間だけ、借りたトークンで枠を使う。
+# この PC が長く止まるとトークンが切れ、そのアカウントはサーバーから使えなくなる
+# （`mag login` でサーバーに自前のログインを持たせれば、借りる必要がなくなる）。
+LEND_CHECK = 60.0              # この PC のログインが更新されたかを見る間隔
+LEND_REPEAT = 1800.0           # 変わっていなくても渡し直す間隔（サーバー側で消された場合に備える）
+_LEND = {}                     # provider -> {"token", "sent", "checked"}
+
+
+def lend_enabled(conf: dict | None) -> bool:
+    return bool(conf) and conf.get("lend", True) is not False
+
+
+def lend_payload(prov: str) -> dict | None:
+    """サーバーへ貸す内容。貸せるログインが無ければ None。更新用のトークンは含めない。"""
+    if prov == "claude":
+        o = current_oauth() or {}
+        tok = o.get("accessToken")
+        if not tok or (o.get("expiresAt") or 0) / 1000.0 - now() < 300:
+            return None
+        email = identify_claude_token(tok)
+        if not email:
+            return None
+        cred = {k: o[k] for k in ("accessToken", "expiresAt", "scopes", "subscriptionType", "rateLimitTier") if k in o}
+        ident = {"email": email}
+    else:
+        auth = codex_live_auth() or {}
+        t = auth.get("tokens") or {}
+        if auth.get("auth_mode") == "apikey" or auth.get("OPENAI_API_KEY") or not t.get("access_token"):
+            return None
+        if (jwt_claims(t["access_token"]).get("exp") or 0) - now() < 300:
+            return None
+        ident = codex_identity(auth)
+        if ident.get("email") in (None, "unknown"):
+            return None
+        cred = {"tokens": {k: t[k] for k in ("access_token", "id_token", "account_id") if t.get(k)},
+                "last_refresh": auth.get("last_refresh")}
+    mine = next((a for a in accounts_of(prov) if (a.get("email") or "").lower() == ident["email"].lower()), None)
+    alias = display(mine) if mine else ident["email"].split("@")[0]
+    return {"provider": prov, "alias": alias, "cred": cred, "ident": ident, "lent": socket.gethostname().split(".")[0]}
+
+
+def lend_one(prov: str) -> str | None:
+    """この PC のログインをサーバーへ渡す。返り値: "lent" / "owned"（サーバーが自前で持っている）/ None。"""
+    try:
+        payload = lend_payload(prov)
+    except Exception as e:
+        log(f"lend[{prov}]: ログインを読めません ({type(e).__name__})")
+        return None
+    if not payload:
+        return None
+    token = payload["cred"].get("accessToken") or payload["cred"]["tokens"]["access_token"]
+    try:
+        status, _hdr, body = remote_link().request(
+            "POST", SERVER_PREFIX + "/cli", {"argv": ["_register"], "stdin": json.dumps(payload)}, timeout=30.0)
+        data = json.loads(body.decode("utf-8")) if status == 200 else {}
+    except (OSError, EOFError, ValueError):
+        return None
+    out = (data.get("stdout") or "").strip().splitlines()
+    result = out[-1] if data.get("rc") == 0 and out and out[-1] in ("lent", "owned") else None
+    if result:
+        before = (_LEND.get(prov) or {}).get("token")
+        _LEND[prov] = {"token": token, "sent": now(), "checked": now()}
+        if result == "lent" and before != token:
+            log(f"lend[{prov}]: この PC のログイン（{payload['ident']['email']}）をサーバーへ貸しました")
+            with contextlib.suppress(Exception):
+                with edit_state() as s:
+                    s.setdefault("remote_lent", {})[prov] = payload["ident"]["email"]
+    return result
+
+
+def lend_tick() -> None:
+    """中継サービスの周回ごとに呼ぶ。この PC のログインが更新されていたら、サーバーへ渡し直す。"""
+    if not lend_enabled(remote_conf()):
+        return
+    for prov in ("claude", "codex"):
+        st = _LEND.setdefault(prov, {"token": None, "sent": 0.0, "checked": 0.0})
+        if now() - st["checked"] < LEND_CHECK:
+            continue
+        st["checked"] = now()
+        try:
+            live = ((current_oauth() or {}).get("accessToken") if prov == "claude"
+                    else ((codex_live_auth() or {}).get("tokens") or {}).get("access_token"))
+        except Exception:
+            continue
+        if live and (live != st["token"] or now() - st["sent"] > LEND_REPEAT):
+            lend_one(prov)
+
+
+def lend_now(verbose: bool = False) -> None:
+    """`mag connect` / `mag push` の直後に、待たずに貸す。"""
+    if not lend_enabled(remote_conf()):
+        return
+    for prov in ("claude", "codex"):
+        if lend_one(prov) == "lent" and verbose:
+            email = (state().get("remote_lent") or {}).get(prov)
+            print(T(f"  {prov}: this machine's sign-in ({email}) is lent to the server while it stays signed in here"
+                    f" — `mag login {prov} NAME` gives the server a sign-in of its own",
+                    f"  {prov}: この PC のログイン（{email}）をサーバーに貸しています（この PC がログインを保っている間だけ有効）"
+                    f" — `mag login {prov} 名前` でサーバーに自前のログインを持たせられます"))
+
+
+def lend_take_back() -> None:
+    """切断するとき、貸していたログインをサーバーの台帳から外す。"""
+    for prov, email in ((state().get("remote_lent") or {}).items()):
+        with contextlib.suppress(OSError, EOFError, ValueError):
+            remote_link().request("POST", SERVER_PREFIX + "/cli", {"argv": ["_register"], "stdin": json.dumps(
+                {"provider": prov, "unlend": True, "ident": {"email": email}})}, timeout=15.0)
+    _LEND.clear()
+
+
+def lend_register(prov: str, alias: str, cred: dict, ident: dict, host: str) -> int:
+    """（サーバー側）クライアントのログインを借りる。自前のログインがあるアカウントには触らない。"""
+    accs = accounts()
+    slug = slug_for(prov, ident["email"])
+    hit = next((a for a in accs if a["slug"] == slug), None)
+    if hit and not hit.get("lent"):
+        print("owned")
+        return 0
+    cred = dict(cred)
+    cred.pop("refreshToken", None)             # 更新するのは貸した PC だけ。サーバーは絶対に更新しない
+    if isinstance(cred.get("tokens"), dict):
+        cred["tokens"] = {k: v for k, v in cred["tokens"].items() if k != "refresh_token"}
+    if not hit:
+        base = alias if alias and not alias_reserved_error(alias) else ident["email"].split("@")[0]
+        label, n = base, 1
+        while label_taken_by(label, accs) or alias_reserved_error(label):
+            n += 1
+            label = f"{base}-{n}"
+        hit = {"slug": slug, "provider": prov, "label": label, "email": ident["email"],
+               "added_at": datetime.now().isoformat(timespec="seconds")}
+        accs.append(hit)
+        log(f"lend: {slug} を {host} から借りました")
+    store_credential(prov, slug, cred)
+    refresh_entry(hit, prov, cred, ident)
+    hit.update({"lent": host or "client", "lent_at": now()})
+    save_accounts(accs)
+    print("lent")
+    return 0
+
+
+def lend_withdraw(prov: str, ident: dict) -> int:
+    """（サーバー側）借りていたログインを台帳から外す。自前のログインには触らない。"""
+    slug = slug_for(prov, str(ident.get("email") or ""))
+    hit = next((a for a in accounts() if a["slug"] == slug and a.get("lent")), None)
+    if hit:
+        save_accounts([a for a in accounts() if a["slug"] != slug])
+        kc_delete(CODEX_MAG_SERVICE if prov == "codex" else MAG_SERVICE, slug)
+        log(f"lend: {slug} を返しました")
+    return 0
+
+
+def cmd_connect(args) -> int:
+    """この PC を magazine server に繋ぐ。会話の行き先（中継）もサーバー経由に切り替える。"""
+    url = (args.url or "").strip().rstrip("/")
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("ssh", "http", "https") or not u.hostname:
+        print(T("✗ the URL must be ssh://HOST, http://HOST:PORT or https://HOST",
+                "✗ URL は ssh://HOST、http://HOST:PORT、https://HOST のいずれかで指定してください"), file=sys.stderr)
+        return 1
+    key = getattr(args, "key", None) or os.environ.get("MAGAZINE_SERVER_KEY")
+    if not key and sys.stdin.isatty():
+        import getpass
+        key = getpass.getpass(T("server key: ", "サーバーの鍵: "))
+    key = (key or "").strip()
+    if not key:
+        print(T("✗ the server key is required (`mag server key` on the server prints it)",
+                "✗ サーバーの鍵が必要です（サーバーで `mag server key` を実行すると表示されます）"), file=sys.stderr)
+        return 1
+    conf = {"url": url}
+    if getattr(args, "no_lend", False):
+        conf["lend"] = False
+    if u.scheme == "ssh":
+        conf.update({"tunnel_port": int(getattr(args, "tunnel_port", None) or SERVER_TUNNEL_PORT),
+                     "server_port": int(getattr(args, "server_port", None) or SERVER_DEFAULT_PORT),
+                     "path": os.environ.get("PATH") or ""})
+    before, before_key = state().get("remote"), kc_read(SERVER_SERVICE, "client")
+    kc_write(SERVER_SERVICE, "client", {"key": key})
+    with edit_state() as s:
+        s["remote"] = conf
+    _REMOTE_KEY[1] = None
+    link = remote_link()
+    info, err = None, remote_wait(link)
+    if not err:
+        try:
+            status, _hdr, body = link.request("GET", SERVER_PREFIX + "/info")
+            if status == 401:
+                err = T("the server rejected the key", "サーバーが鍵を受け付けませんでした")
+            elif status != 200:
+                err = f"HTTP {status}"
+            else:
+                info = json.loads(body.decode("utf-8"))
+        except (OSError, EOFError, ValueError) as e:
+            err = f"{type(e).__name__}: {e}"
+    if err:
+        with edit_state() as s:
+            if before:
+                s["remote"] = before
+            else:
+                s.pop("remote", None)
+        if before_key:
+            kc_write(SERVER_SERVICE, "client", before_key)
+        else:
+            kc_delete(SERVER_SERVICE, "client")
+        _REMOTE_KEY[1] = None
+        print(T(f"✗ could not connect to {url}: {err}", f"✗ {url} に接続できません: {err}"), file=sys.stderr)
+        return 1
+    counts = (info or {}).get("accounts") or {}
+    summary = ", ".join(f"{p} {counts[p]}" for p in ("claude", "codex", "antigravity") if counts.get(p)) \
+        or T("no accounts yet", "アカウント未登録")
+    print(T(f"✓ connected to {url} (magazine {(info or {}).get('magazine')}; {summary})",
+            f"✓ {url} に接続しました（magazine {(info or {}).get('magazine')}; {summary}）"))
+    if u.scheme == "http" and u.hostname not in ("127.0.0.1", "localhost"):
+        print(T("  ⚠ Plain HTTP: prompts and the key cross the network unencrypted. Use it only on a network you trust.",
+                "  ⚠ 平文の HTTP です。会話の中身と鍵が暗号化されずに流れます。信頼できる網の中だけで使ってください。"))
+    if not os.path.exists(ACCOUNTS_PATH):
+        save_accounts([])          # シェルのラッパーが mag を通すようにする
+    rc = 0
+    if IS_WINDOWS:
+        print(T("  The relay is not supported on Windows yet: account commands work, conversations are not routed.",
+                "  Windows では中継がまだ使えません。アカウント操作のコマンドは使えますが、会話はサーバーを通りません。"))
+        return 0
+    if tunnel_command(conf):
+        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+        if e := relay_service_start():     # ssh のトンネルを中継サービスに常駐させる
+            print(T(f"  ⚠ could not start the background service that keeps the ssh tunnel open: {e}",
+                    f"  ⚠ ssh のトンネルを保つ常駐サービスを起動できません: {e}"), file=sys.stderr)
+            rc = 1
+    if current_oauth():
+        rc |= relay_turn_on(operation="mag connect")
+    else:
+        print(T("  Claude Code: not signed in on this machine — `claude auth login`, then `mag relay on claude`.",
+                "  Claude Code: この PC でログインしていません — `claude auth login` のあと `mag relay on claude`。"))
+    if ((codex_live_auth() or {}).get("tokens") or {}).get("access_token"):
+        rc |= codex_relay_turn_on(operation="mag connect")
+    else:
+        print(T("  Codex: not signed in on this machine — `codex login`, then `mag relay on codex`.",
+                "  Codex: この PC でログインしていません — `codex login` のあと `mag relay on codex`。"))
+    lend_now(verbose=True)
+    if accounts():
+        print(T(f"  This machine still holds {len(accounts())} saved account(s). `mag push` moves them to the server.",
+                f"  この PC に保存済みのアカウントが {len(accounts())} 個あります。`mag push` でサーバーへ移せます。"))
+    return rc
+
+
+def cmd_disconnect(args) -> int:
+    rem = remote_conf()
+    if not rem:
+        print(T("not connected to a magazine server", "magazine server には接続していません"))
+        return 0
+    rc = 0
+    if relay_enabled() or relay_settings_installed():
+        rc |= relay_turn_off(operation="mag disconnect")
+    if codex_relay_enabled() or codex_config_installed():
+        rc |= codex_relay_turn_off(operation="mag disconnect")
+    lend_take_back()
+    with edit_state() as s:
+        s.pop("remote", None)
+        s.pop("remote_paying", None)
+        s.pop("remote_lent", None)
+    kc_delete(SERVER_SERVICE, "client")
+    _REMOTE_KEY[1] = None
+    if own := kc_read(SERVER_SERVICE, "agy-own"):
+        try:
+            agy_install_auth(own)
+            kc_delete(SERVER_SERVICE, "agy-own")
+        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+            print(T(f"  ⚠ could not restore this machine's Antigravity sign-in: {e}",
+                    f"  ⚠ この PC の Antigravity のログインを戻せませんでした: {e}"), file=sys.stderr)
+    relay_stop_if_unused("claude", "mag disconnect")
+    print(T(f"✓ disconnected from {rem['url']}. This machine uses its own sign-ins again.",
+            f"✓ {rem['url']} から切断しました。この PC は自分のログインをそのまま使います。"))
+    return rc
+
+
+def cmd_push(args) -> int:
+    """この PC の保管庫にあるアカウントを、接続中のサーバーへ移す（移したものはこの PC から消す）。"""
+    if not remote_conf():
+        print(T("✗ not connected — `mag connect URL` first", "✗ 未接続です。先に `mag connect URL`"), file=sys.stderr)
+        return 1
+    if server_enabled():
+        print(T("✗ this machine is the server; its accounts are already there",
+                "✗ この PC がサーバーです。アカウントはすでにサーバーにあります"), file=sys.stderr)
+        return 1
+    targets = []
+    for name in getattr(args, "aliases", None) or []:
+        acct, err = resolve_account(name)
+        if not acct:
+            print(f"✗ {err}", file=sys.stderr)
+            return 1
+        targets.append(acct)
+    targets = targets or accounts()
+    if not targets:
+        print(T("nothing to move: no accounts are saved on this machine",
+                "移すものがありません（この PC に保存されたアカウントはありません）"))
+        return 0
+    # 保管庫を今のログインに追従させてから比べる（古い写しを「別のログイン」と見誤らないように）
+    sync_live_credentials()
+    codex_sync_live()
+    live = {"claude": (current_oauth() or {}).get("refreshToken"),
+            "codex": ((codex_live_auth() or {}).get("tokens") or {}).get("refresh_token")}
+    plan, rc = [], 0
+    for a in targets:
+        prov = provider_of(a)
+        cred = {"codex": codex_stored_auth, "antigravity": agy_stored_auth}.get(prov, stored_oauth)(a["slug"])
+        mine = (cred or {}).get("refreshToken") if prov == "claude" else ((cred or {}).get("tokens") or {}).get("refresh_token")
+        if not cred:
+            print(T(f"  - {describe(a)}: skipped (no stored credential)", f"  - {describe(a)}: 対象外（認証情報なし）"))
+        elif prov != "antigravity" and mine and mine == live.get(prov):
+            # この PC のアプリが使っているログインそのもの。渡すと、サーバーが更新した時点でここが切れる
+            if lend_enabled(remote_conf()):
+                print(T(f"  - {describe(a)}: stays here (this machine is signed in with it); the server borrows it"
+                        f" while this machine keeps it signed in",
+                        f"  - {describe(a)}: この PC に残します（この PC がログインに使用中）。"
+                        f"この PC がログインを保っている間、サーバーが借りて使います"))
+            else:
+                print(T(f"  - {describe(a)}: stays here (this machine is signed in with it) — "
+                        f"`mag login {prov} {display(a)}` gives the server its own sign-in",
+                        f"  - {describe(a)}: この PC に残します（この PC がこのログインを使用中）— "
+                        f"`mag login {prov} {display(a)}` でサーバー用に別途ログインしてください"))
+        else:
+            plan.append((a, prov, cred))
+    if not plan:
+        lend_now(verbose=True)
+        return 0
+    print(T(f"Moving {len(plan)} account(s) to {remote_conf()['url']}: " + ", ".join(display(a) for a, _p, _c in plan),
+            f"{len(plan)} 個のアカウントを {remote_conf()['url']} へ移します: " + ", ".join(display(a) for a, _p, _c in plan)))
+    print(T("  They are removed from this machine: from now on only the server renews their sign-ins.",
+            "  移したアカウントはこの PC から消えます。以後、ログインの更新はサーバーだけが行います。"))
+    if not getattr(args, "yes", False) and not confirm(T("Continue?", "続けますか?")):
+        print(T("cancelled (use --yes to skip this question)", "中止しました（確認を省くなら --yes）"))
+        return 1
+    for a, prov, cred in plan:
+        ident = {"email": a.get("email"), "plan": a.get("plan"), "account_id": a.get("account_id"),
+                 "auth_method": a.get("auth_method")}
+        if remote_cli(["_register"], stdin=json.dumps(
+                {"provider": prov, "alias": display(a), "cred": cred, "ident": ident})) != 0:
+            print(T(f"  ✗ {display(a)}: not moved (kept on this machine)", f"  ✗ {display(a)}: 移せませんでした（この PC に残しています）"),
+                  file=sys.stderr)
+            rc = 1
+            continue
+        kc_delete({"codex": CODEX_MAG_SERVICE, "antigravity": AGY_MAG_SERVICE}.get(prov, MAG_SERVICE), a["slug"])
+        save_accounts([x for x in accounts() if x["slug"] != a["slug"]])
+        log(f"push: {a['slug']} をサーバーへ移しました")
+    lend_now(verbose=True)
+    return rc
+
+
+def remote_auto(prov: str) -> int:
+    """起動前フック（サーバー利用時）。枠はサーバーが選ぶので、この PC の準備だけ確かめる。"""
+    if prov == "antigravity":
+        return remote_agy_sync()
+    if (relay_enabled if prov == "claude" else codex_relay_enabled)():
+        relay_prepare_switch(prov, operation="mag auto")     # 待ち受けや設定が外れていたら直す
+    return 0
+
+
+def remote_agy_sync() -> int:
+    """agy を起動する前に、サーバーが選んだアカウントのログインをキーチェーンへ入れる。"""
+    if not use_keychain():
+        return 0
+    link = remote_link()
+    try:
+        if not remote_health(link, 1.5) and remote_wait(link, 8.0):
+            return 0               # 届かない: 今のログインのまま起動する
+        status, _hdr, body = link.request("POST", SERVER_PREFIX + "/agy",
+                                          {"action": "credential", "model": agy_active_model()}, timeout=8.0)
+        got = json.loads(body.decode("utf-8")) if status == 200 else None
+    except (OSError, EOFError, ValueError):
+        return 0
+    if not isinstance(got, dict) or not agy_refresh_token(got.get("cred")):
+        return 0
+    live = agy_live_auth()
+    if agy_refresh_token(live) != agy_refresh_token(got["cred"]):
+        if agy_refresh_token(live) and not kc_read(SERVER_SERVICE, "agy-own"):
+            kc_write(SERVER_SERVICE, "agy-own", live)      # 切断したときに戻す、この PC 自身のログイン
+        try:
+            agy_install_auth(got["cred"])
+        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+            print(T(f"[magazine] agy: could not switch to {got.get('label')}: {e}",
+                    f"[magazine] agy: {got.get('label')} に切り替えられません: {e}"), file=sys.stderr)
+            return 0
+        print(T(f"[magazine] agy: {got.get('label')}", f"[magazine] agy: {got.get('label')}"))
+    with edit_state() as s:
+        rp = s.setdefault("remote_paying", {}).setdefault("antigravity", {})
+        last = float((rp.get("") or {}).get("reported") or 0)
+        due = now() - last > 300
+        rp[""] = {"label": got.get("label"), "slug": got.get("slug"), "at": now(),
+                  "reported": now() if due else last}
+    if due:
+        # 残量を測れるのは、そのアカウントでログインしている PC だけ。測ってサーバーへ伝える
+        with contextlib.suppress(OSError):
+            subprocess.Popen([sys.executable, os.path.realpath(__file__), "_agy-report"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    return 0
+
+
+def remote_agy_report() -> int:
+    """（内部）agy の残量を測り、サーバーへ伝える。"""
+    slug = (((state().get("remote_paying") or {}).get("antigravity") or {}).get("") or {}).get("slug")
+    if not remote_conf() or not slug:
+        return 0
+    u = agy_fetch_usage()
+    if not u.get("windows"):
+        return 0
+    try:
+        remote_link().request("POST", SERVER_PREFIX + "/agy",
+                              {"action": "usage", "slug": slug, "windows": u["windows"], "ts": u.get("ts")},
+                              timeout=10.0)
+    except (OSError, EOFError, ValueError):
+        return 1
+    return 0
+
+
 def cmd_watch(args) -> int:
     cfg = config()
     th = args.threshold if args.threshold is not None else cfg["hotswap_threshold"]
@@ -5719,7 +7891,10 @@ def cmd_watch(args) -> int:
     while True:
         try:
             mark_watch_alive()
-            relay_supervise()     # 中継が有効なら、このプロセスの中で動かし続ける
+            if server_enabled() or remote_conf():
+                # 枠の選択は magazine server がリクエストごとに行う。ここでは何も切り替えない。
+                time.sleep(interval)
+                continue
             clear_expired_cooldowns()
             reconcile_current()   # 手動 login で外から差し替えられていても追従する
             cur = get_current("claude")
@@ -5916,6 +8091,17 @@ def watch_daemon_state() -> str:
 def cmd_doctor(args) -> int:
     ok = True
     print(T("-- magazine doctor --", "-- magazine doctor --"))
+    if server_enabled():
+        host, port = server_addr()
+        up = server_listening()
+        print(T(f"magazine server    : on — {host}:{port} {'listening' if up else 'NOT listening (`mag server status`)'}",
+                f"magazine server    : ON — {host}:{port} {'待ち受け中' if up else '待ち受けなし（`mag server status`）'}"))
+        ok &= up
+    if rem := remote_conf():
+        up = remote_health(remote_link())
+        print(T(f"connected to       : {rem['url']} — {'reachable' if up else 'NOT reachable (requests use this machine’s own sign-in)'}",
+                f"接続先サーバー     : {rem['url']} — {'到達可' if up else '届きません（この PC のログインの枠で送信します）'}"))
+        ok &= up
     cur = current_oauth()
     where = (f"keychain {live_service()}/{LIVE_ACCOUNT}" if use_keychain()
              else claude_creds_file())
@@ -5954,7 +8140,12 @@ def cmd_doctor(args) -> int:
     name = real.get("label") if real else T("an unregistered account", "未登録のアカウント")
     print(T(f"active Claude acct : {describe(real) if real else name}",
             f"実際の Claude 現用 : {describe(real) if real else name}"))
-    if relay_enabled():
+    if relay_enabled() and remote_conf():
+        listening, wired = relay_listening(), relay_settings_installed()
+        print(T(f"relay              : on — listening {'OK' if listening else 'NO'}, settings {'OK' if wired else 'missing (`mag relay on`)'}",
+                f"中継               : ON — 待ち受け {'OK' if listening else 'なし'}、設定 {'OK' if wired else 'なし（`mag relay on`）'}"))
+        ok &= listening and wired
+    elif relay_enabled():
         main = main_slug("claude")
         listening, wired = relay_listening(), relay_settings_installed()
         print(T(f"relay              : on — login {label_of(main)}, usage {label_of(get_current('claude'))}",
@@ -5976,7 +8167,7 @@ def cmd_doctor(args) -> int:
         ident = codex_identity(cauth) if cauth else {}
         print(T(f"codex account      : {ident.get('email') or 'not signed in'} ({ident.get('plan') or '?'})",
                 f"codex アカウント   : {ident.get('email') or '未ログイン'} ({ident.get('plan') or '?'})"))
-        if codex_relay_enabled():
+        if codex_relay_enabled() and not remote_conf():
             cmain = main_slug("codex")
             listening, wired = codex_relay_listening(), codex_config_installed()
             signed_main = bool(cmain and codex_account_id(cauth) == codex_account_id(codex_stored_auth(cmain)))
@@ -6230,6 +8421,11 @@ def main() -> int:
     if sys.argv[1:] == ["_update-check"]:
         fetch_latest_release()
         return 0
+    if sys.argv[1:] == ["_register"]:
+        with file_lock(ACCOUNTS_PATH + ".lock"):
+            return cmd_register_stdin()
+    if sys.argv[1:] == ["_agy-report"]:
+        return remote_agy_report()
     p = argparse.ArgumentParser(
         prog="mag",
         description=T("Pool your Claude Code / Codex subscriptions and switch when one runs out",
@@ -6329,7 +8525,10 @@ Registering (the alias is what you type from then on):
     a = sub.add_parser("load", aliases=["use"], help=T("switch to an account by alias (unique prefix ok)","alias でアカウントに切り替え（一意な先頭文字列で可）"))
     a.add_argument("--restart-codex", action="store_true",
                    help=argparse.SUPPRESS)  # Compatibility alias; authentication sync is the default.
-    a.add_argument("alias", metavar="ALIAS"); a.set_defaults(func=cmd_load)
+    a.add_argument("--auto", action="store_true",
+                   help=T("drop the manual choice and return to automatic selection",
+                          "手動の選択を解除して自動選択に戻す"))
+    a.add_argument("alias", metavar="ALIAS", nargs="?"); a.set_defaults(func=cmd_load)
 
     a = sub.add_parser("next", help=T("advance to the next account","次のアカウントに切り替え"))
     a.add_argument("--no-probe", action="store_true")
@@ -6371,13 +8570,44 @@ Registering (the alias is what you type from then on):
     a.add_argument("--prompt", help="再開時に送る最初の一言")
     a.set_defaults(func=cmd_resume)
 
+    a = sub.add_parser("server", help=T("run this machine as a magazine server: it holds every account and picks one per request",
+                                        "この PC を magazine server にする（全アカウントを持ち、リクエストごとに枠を選ぶ）"))
+    a.add_argument("action", nargs="?", choices=["on", "off", "status", "run", "key"])
+    a.add_argument("--bind", metavar="ADDR", help=T("address to listen on (default 127.0.0.1)", "待ち受けるアドレス（既定 127.0.0.1）"))
+    a.add_argument("--port", type=int, help=T(f"port (default {SERVER_DEFAULT_PORT})", f"ポート（既定 {SERVER_DEFAULT_PORT}）"))
+    a.add_argument("--rotate", action="store_true", help=T("with `key`: issue a new key", "`key` のとき: 鍵を作り直す"))
+    a.set_defaults(func=cmd_server)
+
+    a = sub.add_parser("connect", help=T("use the accounts on a magazine server from this machine",
+                                         "この PC から magazine server のアカウントを使う"))
+    a.add_argument("url", metavar="URL", help="ssh://HOST | http://HOST:PORT | https://HOST")
+    a.add_argument("--key", help=T("server key (or MAGAZINE_SERVER_KEY; prompted if omitted)",
+                                   "サーバーの鍵（MAGAZINE_SERVER_KEY でも可。省略時は入力を求めます）"))
+    a.add_argument("--server-port", type=int, help=T("with ssh://: the server's port on that host",
+                                                     "ssh:// のとき: 接続先でサーバーが待ち受けているポート"))
+    a.add_argument("--tunnel-port", type=int, help=T("with ssh://: local port for the tunnel",
+                                                     "ssh:// のとき: トンネルに使うこの PC のポート"))
+    a.add_argument("--no-lend", action="store_true",
+                   help=T("do not lend this machine's own sign-in to the server",
+                          "この PC 自身のログインをサーバーへ貸さない"))
+    a.set_defaults(func=cmd_connect)
+    sub.add_parser("disconnect", help=T("stop using the magazine server", "magazine server の利用をやめる")).set_defaults(func=cmd_disconnect)
+    a = sub.add_parser("push", help=T("move this machine's saved accounts to the connected server",
+                                      "この PC に保存したアカウントを、接続中のサーバーへ移す"))
+    a.add_argument("aliases", nargs="*", metavar="ALIAS")
+    a.add_argument("-y", "--yes", action="store_true")
+    a.set_defaults(func=cmd_push)
+
     sub.add_parser("statusline", help=T("(internal) called by the statusLine hook","(内部) statusLine から呼ばれる")).set_defaults(func=cmd_statusline)
     sub.add_parser("install-statusline", help=T("wire up the statusLine hook","statusLine 連携を設定")).set_defaults(func=cmd_install_statusline)
     sub.add_parser("doctor", help=T("check the installation","インストール状態を確認")).set_defaults(func=cmd_doctor)
 
     args = p.parse_args()
+    if args.cmd in REMOTE_FORWARD and remote_conf():
+        # アカウントの台帳はサーバーにある。同じコマンドをそのままサーバーで実行して結果を表示する。
+        return remote_cli(sys.argv[1:])
     try:
-        if args.func in (cmd_add, cmd_login, cmd_update, cmd_remove, cmd_rename, cmd_main):
+        if args.func in (cmd_add, cmd_login, cmd_update, cmd_remove, cmd_rename, cmd_main, cmd_push):
             with file_lock(ACCOUNTS_PATH + ".lock"):
                 rc = args.func(args)
         else:

@@ -63,6 +63,20 @@ class MainAccount(Harness):
         self.watch_once()
         self.assertEqual(mag.get_current("claude"), "main")
 
+    def test_watch_waits_while_a_model_weekly_window_on_main_is_spent(self):
+        # Account-wide 7d at 92% with 7d/Fable at 100%: returning would stop Fable.
+        self.set_main("main")
+        mag.set_current("claude", "fourdesign")          # automatic move to a spare
+        self.usage["main"] = weekly(92)
+        self.usage["main"]["scoped"] = [{"model": "Fable", "pct": 100, "resets_at": time.time() + 3600}]
+        self.watch_once()
+        self.auto()
+        self.assertEqual(mag.get_current("claude"), "fourdesign")
+        self.assertEqual(mag.main_ready("claude"), (None, "main Fable at 100%"))
+        self.usage["main"]["scoped"][0]["pct"] = 40
+        self.watch_once()
+        self.assertEqual(mag.get_current("claude"), "main")
+
     def test_manual_choice_is_not_pulled_back_to_main(self):
         self.set_main("main")
         self.use("fourdesign")

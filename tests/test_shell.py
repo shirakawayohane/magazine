@@ -19,7 +19,7 @@ class ShellIntegration(unittest.TestCase):
             data.mkdir()
             (data / "accounts.json").write_text("[]")
             source = Path(__file__).resolve().parents[1]
-            for name in ("mag", "claude", "codex"):
+            for name in ("mag", "claude", "codex", "agy"):
                 script = root / name
                 body = '#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$MAGAZINE_TEST_TRACE"\n'
                 if name == "mag":
@@ -50,16 +50,17 @@ class ShellIntegration(unittest.TestCase):
                 self.assertEqual(observed_proxy.read_text().strip(),
                                  "unset" if proxy == "http://127.0.0.1:47821" else proxy)
             elif expect_auto:
-                self.assertIn("mag auto --no-probe --provider codex", lines[0])
+                name = {"agy": "antigravity"}.get(provider, provider)
+                self.assertIn(f"mag auto --no-probe --provider {name}", lines[0])
 
     def test_bash_normal_launch_and_auth_passthrough(self):
-        for provider, args, auto in (("claude", "", True), ("codex", "", True),
+        for provider, args, auto in (("claude", "", True), ("codex", "", True), ("agy", "-p hello", True),
                                       ("claude", "auth status", False), ("codex", "login", False)):
             with self.subTest(provider=provider, args=args):
                 self.exercise("bash", provider, args, auto)
 
     def test_fish_normal_launch_and_auth_passthrough(self):
-        for provider, args, auto in (("claude", "", True), ("codex", "", True),
+        for provider, args, auto in (("claude", "", True), ("codex", "", True), ("agy", "-p hello", True),
                                       ("claude", "auth status", False), ("codex", "login", False)):
             with self.subTest(provider=provider, args=args):
                 self.exercise("fish", provider, args, auto)

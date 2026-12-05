@@ -1,5 +1,31 @@
 # Compatibility and verification
 
+## Unreleased
+
+### magazine server (2026-12-05)
+
+- On macOS, a real Claude Code request (`claude -p`, pointed at a temporary server on
+  `127.0.0.1` with the server key as its token) returned `OK` through the server. The
+  account placed first held an invalid token: the provider answered 401, the server set
+  it aside and re-sent the request on the next account without the client noticing.
+  A second request for a model with its own weekly window was assigned to that window.
+- That run showed the rate-limit response headers the server reads between usage polls:
+  `anthropic-ratelimit-unified-{5h,7d}-{utilization,reset,status}` (utilization as a 0–1
+  fraction, reset in epoch seconds), and the per-model window under an opaque name
+  (`7d_oi-utilization`, `-reset`, `-status`, `-at-limit`). The header layout of a real 429
+  was not observed; the handling of 429 is covered with constructed responses only.
+- Temporary server and client processes on one Mac exercised `mag connect` (wrong and
+  correct key), forwarded `list` / `status` / `use` / `next` / `rename` / `remove`,
+  `mag push`, and `mag disconnect`, over `http://127.0.0.1`.
+- A temporary client lent a constructed Codex sign-in to a temporary server process;
+  the server listed it as lent and stored no refresh token. Lending a real Claude Code
+  sign-in, and what happens to a lent access token when the application renews its
+  login, were not observed.
+- Not run live: the client relay path against a real server (covered in-process with
+  socket pairs and a stand-in provider), an `ssh://` connection (the tunnel supervisor is
+  tested with a stand-in forwarder), Codex and Antigravity through a server, Linux and
+  Windows as the server machine.
+
 ## v0.1.5
 
 - On macOS, a Claude Code request launched from fish succeeded with an inherited
@@ -199,6 +225,11 @@ switch trigger, observed account, and whether the next request/resume succeeds, 
 publishing credentials or transcripts.
 
 ## Known limitations
+
+- A magazine server has no per-client identity or quota: one shared key grants everything
+  the server offers. Conversation content passes through the server in clear text.
+- When no account on the server is usable, a connected client sends the request with its
+  own login. With metered billing enabled on that account, this can incur charges.
 
 - Codex requires ChatGPT subscription credentials in its file store (default or
   `CODEX_HOME`); keyring-only storage is unsupported. Shared servers can retain

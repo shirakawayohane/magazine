@@ -289,6 +289,140 @@ relay sends conversation requests with that spare's credential and account ID.
   removes the line again. An interruption can still require Codex to reconnect.
 - Not available on Windows, or when `openai_base_url` / `OPENAI_BASE_URL` is already set.
 
+## magazine server: the same accounts on every machine
+
+For people who work on more than one computer and want every machine to draw on the same
+set of accounts. One machine (the *server*) holds all saved accounts; the others
+(*clients*) keep their own provider sign-in and send conversation requests through the
+server, which decides for each request whose usage it spends.
+
+```sh
+# on the machine that will hold the accounts
+mag server on                       # prints the `mag connect …` line, including the key
+
+# on every machine that should use them
+mag connect ssh://my-server --key mgz_…
+mag push                            # move the accounts saved here to the server
+mag login claude spare              # sign-ins from now on are stored on the server
+```
+
+`mag push` needs no new sign-in: saved accounts move as they are, and the one account
+each provider CLI is signed in with on that machine is [lent](#the-sign-in-a-machine-uses-itself)
+to the server instead of moved.
+
+After `mag connect`, `claude`, `codex` and `agy` are started as usual. `mag status`,
+`limits`, `list`, `use`, `next`, `remove`, `rename` and `login` act on the server's
+accounts. `mag disconnect` returns the machine to its own sign-ins.
+
+### How a request is routed
+
+The client side is the [relay](#relay-switch-only-the-usage) that already exists:
+Claude Code and Codex stay signed in to the account of that machine, so Artifacts,
+Remote Control, Cloud tasks and the account page keep working there. Only conversation
+requests (`POST /v1/messages…`, Codex `/backend-api/codex/…`) that carry that machine's
+own login are sent to the server, with the server key in place of the login. The server
+replaces the key with the chosen account's credential and forwards the request to the
+provider.
+
+| Situation | What happens |
+| --- | --- |
+| The provider answers 429 or 401 for the chosen account | The server sets that account aside and re-sends the same request on the next one; the client sees only the final answer |
+| No account on the server is usable | The server answers 503 and the client sends the request with its own login |
+| The server cannot be reached | The client sends the request with its own login, and notifies at most once an hour |
+| The server key is rejected | Same; `mag connect` must be run again with the current key |
+
+Falling back to the machine's own login keeps work going, and it means usage of that
+account can be spent even when the server considered every account used up.
+
+### Which account pays
+
+- Among usable accounts, the one whose **weekly window resets soonest** is used first:
+  quota left at a reset is lost, so the quota that disappears first is spent first.
+  An account whose window has not started yet comes last.
+- **Model windows are separate.** When the usage endpoint reports a weekly window for one
+  model (shown as `7d/Fable` in `mag limits`), requests for that model are served only
+  from accounts with that window left, ordered by that window's reset. Other models
+  ignore it, so an account whose `7d/Fable` is used up keeps serving other models.
+- An account is skipped at `hotswap_threshold` (97%) of its 5-hour or weekly window.
+  When the usage endpoint says metered billing is off, the threshold is
+  `seven_day_threshold` (99.5%): such an account stops at the limit instead of billing,
+  and the 429 it returns is retried on the next account.
+- `mag use NAME` puts one account first until it reaches 100%; `mag use --auto` returns
+  to the automatic order.
+- Usage is read from the usage endpoint every `server_usage_interval` seconds (300), and
+  from the rate-limit headers of every response in between.
+- Codex conversations hold one WebSocket per conversation. The account is chosen when
+  the connection opens; when the order changes, connections that have been quiet for
+  3 seconds are closed so the next turn reconnects on the new account.
+
+### Antigravity CLI
+
+`agy` offers no base-URL setting, so there is nothing to route. Instead, the shell
+wrapper asks the server which account to use before `agy` starts and installs that
+account's Google sign-in in the keychain; the sign-in the machine had before is kept and
+restored by `mag disconnect`. Usage can only be measured by a machine signed in to the
+account, so the client measures it after launch and reports it to the server.
+
+### Why the server keeps the credentials
+
+Anthropic and OpenAI refresh tokens are single-use: when two machines renew the same
+sign-in, one of them is signed out. Handing account credentials to clients was therefore
+rejected. The server is the only holder and the only one that renews them, and each
+machine keeps a separate sign-in of its own.
+
+Two consequences:
+
+- `mag add` and `mag update` are refused on a connected machine for Claude Code and
+  Codex, because they would hand the machine's own sign-in to the server. `mag login`
+  signs in separately in a temporary profile and stores the result on the server.
+- `mag push` moves the accounts saved on this machine to the server and deletes them
+  locally. The account the machine is signed in with stays on the machine.
+
+### The sign-in a machine uses itself
+
+The account Claude Code (or Codex) is signed in with on a client cannot be moved: the
+application on that machine keeps renewing it. So that the account still counts among
+the server's accounts without a second sign-in, the client *lends* it: it sends the
+server the current access token — never the refresh token — and sends the new one each
+time the application renews it (checked every 60 seconds by the background service).
+
+- The server lists the account as `↔ lent by HOST` and orders it like any other.
+- A lent token cannot be renewed by the server. If the lending machine stays off or
+  signed out past the token's lifetime (about 8 hours for Claude Code at the time of
+  writing), the account is skipped until that machine is back.
+- `mag login PROVIDER NAME` for the same account gives the server a sign-in of its own;
+  lending for it then stops. This is the choice when the account must stay available
+  while the machine is off.
+- `mag disconnect` withdraws what the machine lent. `mag connect … --no-lend` never
+  lends; the machine's own account is then only used by that machine's fallback.
+
+Pointing Claude Code at the server with `ANTHROPIC_BASE_URL` and using the server key as
+its token works for conversations, but Claude Code then has no login for anything else
+and turns off Remote Control and some tools, so the relay remains the entry point.
+
+### Connection and key
+
+| URL | Transport |
+| --- | --- |
+| `ssh://[user@]host[:port]` | magazine keeps `ssh -N -L 127.0.0.1:47831:localhost:47830 host` open in its background service. No port has to be opened on the server; your ssh configuration (keys, `ProxyCommand`) is used |
+| `http://host:port` | Plain HTTP. Prompts, responses and the key are not encrypted: use it only inside a network you trust, and start the server with `mag server on --bind ADDRESS` |
+| `https://host[/path]` | For a TLS-terminating reverse proxy in front of the server |
+
+The server listens on `127.0.0.1:47830` unless `--bind` / `--port` say otherwise
+(`--server-port` and `--tunnel-port` on `mag connect` change the two ends of the ssh
+forward). Every request except the health check needs the key. `mag server key` prints
+it and `mag server key --rotate` replaces it, after which clients must connect again.
+Anyone holding the key can spend the usage of every account on the server, and can add
+or remove accounts; they cannot read the stored credentials through the server, except
+Antigravity sign-ins, which are handed to clients by design.
+
+The server runs in the same supervised service as the relay (`com.magazine.relay` on
+macOS, `magazine-relay.service` on Linux). Where no service manager is available, keep
+`mag server run` running instead. On the server machine itself, `mag watch` and the
+relay's own switching are idle: the server chooses per request and never changes that
+machine's provider sign-in. To work on the server machine itself with the same accounts,
+connect it to its own server (`mag connect http://127.0.0.1:47830 --key …`).
+
 ## Usage data and network access
 
 | Operation | Data source / side effects |
@@ -397,14 +531,16 @@ There is no general token-savings guarantee.
 The default data directory is the user's `.config/magazine`. An existing
 `.claude-magazine` directory takes precedence for compatibility. `MAGAZINE_HOME`
 overrides both. `accounts.json`, `state.json`, `config.json`, `live/`, `logs/`, and
-file-backed `secrets/` live there. `mag doctor` prints the log path in use.
+file-backed `secrets/` live there, and on a magazine server also `server-usage.json`
+(the last usage reading per account). `mag doctor` prints the log path in use.
 
 See [SECURITY.md](../SECURITY.md) for credentials and temporary login files.
 
 ## Uninstall
 
-First run `mag main clear` while the command is installed to restore provider routing
-and remove the relay service. Then remove saved accounts with `mag remove <name>`.
+First run `mag disconnect` (on a machine connected to a magazine server), `mag server off`
+(on the server) and `mag main clear` while the command is installed, to restore provider
+routing and remove the relay service. Then remove saved accounts with `mag remove <name>`.
 This also removes their magazine credential entries; deleting the source alone does
 not remove Keychain entries. It does not sign out the provider's active account.
 

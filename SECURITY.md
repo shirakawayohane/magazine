@@ -49,12 +49,40 @@ a spare account's access token and account ID; a request without that token is f
 unchanged, so a local process cannot borrow a spare without the main login. Nothing else
 is changed and no request content is logged.
 
+## magazine server
+
+`mag server on` makes a machine hold the saved accounts for other machines
+([how it works](docs/guide.md#magazine-server-the-same-accounts-on-every-machine)).
+What that changes:
+
+- **The server machine holds every credential.** On Linux and Windows they are files in
+  `secrets/` readable by that operating-system user, so any process running as that user
+  (including CI jobs or other people sharing the login) can read them. Use an account
+  that only you run code as.
+- **The key is the whole access control.** A client presents one shared key
+  (`Authorization: Bearer mgz_…`, compared in constant time). Its holder can spend the
+  usage of every account, add or remove accounts, and receive Antigravity sign-ins.
+  It cannot read Claude Code or Codex credentials. The key is stored like a credential on
+  both sides; rotate it with `mag server key --rotate`.
+- **Transport.** The listener is plain HTTP and binds `127.0.0.1` by default. `ssh://`
+  connections travel inside an ssh port forward. `http://` to another host sends prompts,
+  responses and the key unencrypted and is meant for a trusted private network only.
+- **Content.** Conversation requests and responses pass through the server process in
+  clear text. They are not written to disk or logged; the log records which account
+  served a request and why an account was set aside.
+- A connected client replaces its own login with the key before a request leaves the
+  machine. Separately, unless connected with `--no-lend`, it lends the server the
+  **access token** of the account its provider CLI is signed in with, so that account can
+  serve other machines too. The refresh token never leaves the client; the server stores
+  the lent token like its other credentials and cannot renew it.
+
 ## Communications
 
 The Python implementation calls Anthropic usage/profile and OAuth endpoints and OpenAI's
 OAuth endpoint. Provider CLIs perform login and optional small usage/pre-check requests.
 See the [operation-by-operation explanation](docs/guide.md#usage-data-and-network-access).
-There is no magazine-operated server or telemetry endpoint.
+There is no magazine-operated server or telemetry endpoint; a magazine server is one you
+run yourself.
 
 The implementation depends on provider credential and journal formats. It has not had
 an independent security audit. Local credential switching is not session isolation:

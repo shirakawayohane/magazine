@@ -26,6 +26,9 @@ resume preview, not a live AI session. [Text version and reproduction](docs/demo
 - **Keep your work on one account.** After `mag main ALIAS`, Claude Code (or Codex) stays
   signed in to that main account — Artifacts, Remote Control, Cloud tasks and everything
   else stay there — while only the usage moves between accounts. [How the relay works](docs/guide.md#relay-switch-only-the-usage).
+- **Use the same accounts on every machine.** `mag server on` on one machine and
+  `mag connect` on the others: every request is sent on the account whose weekly window
+  resets soonest, with per-model windows tracked separately. [magazine server](docs/guide.md#magazine-server-the-same-accounts-on-every-machine).
 - **Small install.** One Python script, standard library only. No proxy server until you choose a main account, and no
   extra Python packages. Optional shell integration checks accounts before launching
   the usual CLI.
@@ -162,6 +165,8 @@ format; magazine does not itself cache or replay agent results.
 | `mag update <name>` | Re-save credentials after signing in again |
 | `mag rename <old> <new>` | Change an account name |
 | `mag remove <name>` | Remove a saved account |
+| `mag server on` / `mag connect <url>` | Keep accounts on one machine and use them from others |
+| `mag push` | Move the accounts saved on this machine to the connected server |
 | `mag install-statusline` | Install or repair Claude status-line integration |
 | `mag doctor` | Inspect setup; currently includes Claude checks even on Codex-only installs |
 

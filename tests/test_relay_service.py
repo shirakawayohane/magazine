@@ -41,7 +41,7 @@ class Startup(Base):
         self.patch("RELAY_START_WAIT", 0)
         self.assertIn("did not start", ENSURE_RUNNING("claude"))
 
-    def test_watch_does_not_bind_over_the_service_listener(self):
+    def test_supervisor_leaves_a_healthy_existing_relay_alone(self):
         self.patch("_RELAY_SERVERS", {})
         self.patch("_RELAY_FAIL_AT", {})
         self.patch("relay_enabled", lambda: True)
@@ -50,6 +50,29 @@ class Startup(Base):
         with mock.patch.object(mag, "RelayServer") as server:
             mag.relay_supervise()
         server.assert_not_called()
+
+    def test_watch_does_not_start_a_relay_when_its_port_is_busy(self):
+        self.patch("_RELAY_SERVERS", {})
+        self.patch("_RELAY_FAIL_AT", {})
+        self.patch("relay_enabled", lambda: True)
+        self.patch("codex_relay_enabled", lambda: False)
+        self.patch("notify", mock.Mock())
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            self.patch("relay_port", lambda: port)
+            # The occupied socket won't answer a health check. Stop after
+            # entering the first usage-monitor iteration.
+            with (
+                mock.patch.object(mag, "RelayServer", wraps=mag.RelayServer) as server,
+                mock.patch.object(mag, "clear_expired_cooldowns", side_effect=KeyboardInterrupt) as scan,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(mag.cmd_watch(argparse.Namespace(threshold=None, interval=20)), 0)
+            scan.assert_called_once()
+            server.assert_not_called()
+        mag.notify.assert_not_called()
 
     @unittest.skipIf(mag.IS_WINDOWS, "launchd requires Unix user IDs")
     def test_loaded_launchd_service_reports_a_failed_start(self):
