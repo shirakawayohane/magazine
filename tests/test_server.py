@@ -88,7 +88,7 @@ class FakeUpstream:
 class ServerBase(Base):
     def setUp(self):
         super().setUp()
-        for name in ("server-usage.json",):
+        for name in ("server-usage.json", "server-pools.json"):
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(mag.ROOT, name))
         for slug in ("a", "b", "c"):
@@ -823,7 +823,7 @@ class LongLivedToken(ServerBase):
     """A token from `claude setup-token`: a year long, no refresh, usage read from conversation headers."""
 
     def register(self, alias, token=LONG, headers=None, status=200):
-        self.patch("inference_probe", lambda tok, timeout=30.0: (status, headers or {}))
+        self.patch("inference_probe", lambda tok, timeout=30.0, **kw: (status, headers or {}))
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = mag.long_token_register(alias, mag.long_token_oauth(token))
@@ -860,7 +860,7 @@ class LongLivedToken(ServerBase):
     def test_usage_is_read_from_a_one_token_conversation(self):
         reset = time.time() + 2 * DAY
         self.patch("stored_oauth", lambda slug: mag.long_token_oauth(LONG))
-        self.patch("inference_probe", lambda tok, timeout=30.0: (200, long_headers(40, reset)))
+        self.patch("inference_probe", lambda tok, timeout=30.0, **kw: (200, long_headers(40, reset)))
         real = mag.probe_long("a", mag.long_token_oauth(LONG), {"ok": False})
         self.assertTrue(real["ok"])
         self.assertEqual(real["seven_day"]["pct"], 40.0)
@@ -868,7 +868,7 @@ class LongLivedToken(ServerBase):
         self.assertFalse(real["metered"]["enabled"])
 
     def test_a_revoked_or_expired_token_marks_the_account_dead(self):
-        self.patch("inference_probe", lambda tok, timeout=30.0: (401, {}))
+        self.patch("inference_probe", lambda tok, timeout=30.0, **kw: (401, {}))
         self.assertTrue(mag.probe_long("a", mag.long_token_oauth(LONG), {})["dead"])
         old = {**mag.long_token_oauth(LONG), "expiresAt": (time.time() - 1) * 1000}
         self.assertTrue(mag.probe_long("a", old, {})["dead"])
@@ -883,6 +883,57 @@ class LongLivedToken(ServerBase):
         orch._usage["a"]["seen"] = time.time() - 2 * mag.LONG_PROBE_EVERY
         orch.refresh("a")
         self.assertEqual(calls, ["a"])
+
+    def test_a_model_window_is_learned_from_a_conversation_when_no_usage_api_names_it(self):
+        # A long-lived token cannot read the usage API, the only place that names "Fable".
+        reset = time.time() + 2 * DAY
+        self.patch("stored_oauth", lambda slug: mag.long_token_oauth(LONG))
+        measured = []
+        self.patch("probe", lambda slug: (measured.append(slug), usage(40, 3))[1])
+        orch = self.orchestrator(a=usage(40, 1), b=usage(40, 3))
+        self.assertEqual(orch.pool_of("claude", "claude-fable-5-2"), "")
+        self.serve(orch, FakeUpstream(lambda req: response(headers=(
+            "anthropic-ratelimit-unified-7d-utilization: 0.41", f"anthropic-ratelimit-unified-7d-reset: {reset:.0f}",
+            "anthropic-ratelimit-unified-7d_oi-utilization: 0.33",
+            f"anthropic-ratelimit-unified-7d_oi-reset: {reset:.0f}"))))
+        res, _ = self.post(model="claude-fable-5-2", extra={"User-Agent": "claude-cli/2.1.337 (external, cli)"})
+        self.assertEqual(res.getheader("X-Magazine-Pool"), "Fable")
+        self.assertEqual(orch._usage["a"]["scoped"], [{"model": "Fable", "pct": 33.0, "resets_at": float(f"{reset:.0f}")}])
+        self.assertEqual(orch.pool_of("claude", "claude-fable-5-2"), "Fable")
+        self.assertEqual(orch.pool_of("claude", "claude-sonnet-5-5"), "")
+        learned = mag.known_pools()["Fable"]
+        self.assertEqual((learned["model"], learned["ua"]), ("claude-fable-5-2", "claude-cli/2.1.337 (external, cli)"))
+        # Every account's Fable window is now measured, even ones read a moment ago.
+        orch.tick(3600)
+        deadline = time.time() + 3            # the server's own loop may have picked the work up first
+        while set(measured) != {"a", "b", "c"} and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(set(measured), {"a", "b", "c"})
+        self.assertEqual(mag.Orchestrator().pool_of("claude", "claude-fable-5-2"), "Fable")   # survives a restart
+
+    def test_a_known_model_window_is_measured_with_that_model(self):
+        reset = time.time() + 2 * DAY
+        mag.write_json(mag.ORCH_POOLS_PATH, {"Fable": {"model": "claude-fable-5-2", "ua": "claude-cli/9", "ts": 1}})
+        sent = []
+
+        def fake(tok, timeout=30.0, model=None, ua=None):
+            sent.append((model, ua))
+            extra = {"anthropic-ratelimit-unified-7d_oi-utilization": "0.6",
+                     "anthropic-ratelimit-unified-7d_oi-reset": f"{reset:.0f}"} if model else {}
+            return 200, {**long_headers(40, reset), **extra}
+        self.patch("inference_probe", fake)
+        got = mag.probe_long("a", mag.long_token_oauth(LONG), {"ok": False})
+        self.assertEqual(sent, [(None, None), ("claude-fable-5-2", "claude-cli/9")])
+        self.assertEqual(got["scoped"], [{"model": "Fable", "pct": 60.0, "resets_at": float(f"{reset:.0f}")}])
+
+    def test_a_model_window_that_could_not_be_measured_keeps_its_last_reading(self):
+        self.patch("stored_oauth", lambda slug: mag.long_token_oauth(LONG))
+        self.readings["a"] = usage(50, 2)                      # the measurement came back without Fable
+        orch = self.orchestrator()
+        orch._usage["a"] = {**usage(40, 2, fable=70), "ts": 0}
+        orch.refresh("a")
+        self.assertEqual(orch._usage["a"]["seven_day"]["pct"], 50)
+        self.assertEqual([sc["pct"] for sc in orch._usage["a"]["scoped"]], [70])
 
     def test_list_shows_when_a_sign_in_ends(self):
         self.patch("stored_oauth", lambda slug: {**oauth(slug), "refreshTokenExpiresAt": (time.time() + 3 * DAY) * 1000})

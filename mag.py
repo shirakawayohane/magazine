@@ -2404,14 +2404,19 @@ def long_token_oauth(token: str) -> dict:
             "scopes": ["user:inference"], "longLived": True, "issuedAt": int(t * 1000)}
 
 
-def inference_probe(token: str, timeout: float = 30.0) -> tuple[int, dict]:
-    """1 トークンだけの会話を送り、(HTTP status, 小文字のヘッダー) を返す。届かなければ OSError。"""
-    body = {"model": LONG_PROBE_MODEL, "max_tokens": 1,
+def inference_probe(token: str, timeout: float = 30.0, model: str | None = None,
+                    ua: str | None = None) -> tuple[int, dict]:
+    """1 トークンだけの会話を送り、(HTTP status, 小文字のヘッダー) を返す。届かなければ OSError。
+
+    新しいモデルは古い Claude Code の名乗りを 400 で断るので、モデル別の枠を測るときは
+    そのモデルを実際に使ったクライアントの User-Agent を ua に渡す。
+    """
+    body = {"model": model or LONG_PROBE_MODEL, "max_tokens": 1,
             "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
             "messages": [{"role": "user", "content": "OK"}]}
     req = urllib.request.Request(MESSAGES_URL, data=json.dumps(body).encode(), method="POST", headers={
         "Authorization": f"Bearer {token}", "anthropic-version": "2023-06-01",
-        "anthropic-beta": "oauth-2025-04-20", "Content-Type": "application/json", "User-Agent": UA})
+        "anthropic-beta": "oauth-2025-04-20", "Content-Type": "application/json", "User-Agent": ua or UA})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as res:
             res.read()
@@ -2435,6 +2440,32 @@ def usage_from_headers(hdr: dict) -> dict | None:
     out["metered"] = {"enabled": (over != "rejected") if over else None,
                       "reason": hdr.get(ORCH_RL_PREFIX + "overage-disabled-reason")}
     return out
+
+
+def model_pool_name(model: str | None) -> str:
+    """モデル ID から、モデル別の枠の名前を作る（claude-fable-5-2 → "Fable"）。
+
+    usage API はこの名前を返すが、長期トークンでは usage API を読めない。応答ヘッダーの
+    枠の名前（7d_oi など）からもモデルは分からないので、リクエストのモデルから作る。
+    """
+    m = re.match(r"claude-([a-z]+)", (model or "").lower())
+    return m.group(1).capitalize() if m else ""
+
+
+def scoped_from_headers(hdr: dict) -> dict | None:
+    """応答ヘッダーにモデル別の枠がちょうど 1 つあれば、その {"pct", "resets_at"}。"""
+    extra = [d for n, d in Orchestrator._windows(hdr).items()
+             if n not in ("5h", "7d") and ("utilization" in d or "reset" in d)]
+    if len(extra) != 1:
+        return None
+    pct = extra[0].get("utilization")
+    return {"pct": round(pct * 100.0, 2) if pct is not None else None, "resets_at": extra[0].get("reset")}
+
+
+def known_pools() -> dict:
+    """サーバーが会話から覚えた、モデル別の枠。{名前: {"model", "ua", "ts"}}。"""
+    saved = read_json(ORCH_POOLS_PATH, {})
+    return {k: v for k, v in saved.items() if isinstance(v, dict) and v.get("model")} if isinstance(saved, dict) else {}
 
 
 def probe_long(slug: str, oauth: dict, res: dict) -> dict:
@@ -2468,6 +2499,14 @@ def probe_long(slug: str, oauth: dict, res: dict) -> dict:
         res.update({"error": f"HTTP {status}", "info_unavailable": True})
         return res
     res.update({"ok": True, **u})
+    # モデル別の枠は、そのモデルへ送った応答にしか載らない。覚えている枠ごとに 1 トークン送る
+    for name, how in known_pools().items():
+        try:
+            _st, h = inference_probe(oauth["accessToken"], model=how["model"], ua=how.get("ua"))
+        except (urllib.error.URLError, OSError):
+            continue
+        if sc := scoped_from_headers(h):
+            res["scoped"].append({"model": name, **sc})
     return res
 
 
@@ -6151,6 +6190,8 @@ REMOTE_FORWARD = ("remove", "rm", "rename", "mv", "status", "st", "list", "ls", 
                   "load", "use", "next", "hit")
 SERVER_CLI = REMOTE_FORWARD + ("_register",)
 ORCH_USAGE_PATH = os.path.join(ROOT, "server-usage.json")
+ORCH_POOLS_PATH = os.path.join(ROOT, "server-pools.json")     # 会話から覚えたモデル別の枠（名前 → 測るときのモデル）
+ORCH_POOL_RELEARN = 3600.0      # 同じモデルのまま User-Agent だけが変わったとき、書き直すまでの間隔
 ORCH_VIEW_TTL = 1.0
 ORCH_HOLD_AUTH = 600.0         # 401/403 を返したアカウントを外しておく秒数
 ORCH_HOLD_UNKNOWN = 300.0      # 429 で復帰時刻が分からないとき
@@ -6456,6 +6497,8 @@ class Orchestrator:
         self._claude_auth = RelayAuth()
         self._codex_auth = CodexRelayAuth()
         self.reprobe = set()       # すぐ残量を取り直したいアカウント
+        self._force = set()        # 最近読めていても測り直すアカウント（新しい枠を覚えた直後）
+        self._pools = known_pools()
         self.wake = threading.Event()
 
     # ── 台帳と残量 ──
@@ -6487,7 +6530,7 @@ class Orchestrator:
             return ""
         wanted = model.lower()
         names = {sc.get("model") for u in list(self._usage.values()) for sc in (u.get("scoped") or [])
-                 if isinstance(sc, dict) and sc.get("model")}
+                 if isinstance(sc, dict) and sc.get("model")} | set(self._pools)
         for name in sorted(names, key=len, reverse=True):
             if name.lower().replace(" ", "-") in wanted:
                 return name
@@ -6577,7 +6620,7 @@ class Orchestrator:
                 continue
             self._used[slug] = now()
             self.note_paying(prov, pool, slug, stand_in=bool(exclude))
-            return {"slug": slug, "pool": pool, **cred}
+            return {"slug": slug, "pool": pool, "model": model, **cred}
         return None
 
     def note_paying(self, prov: str, pool: str, slug: str, stand_in: bool = False) -> None:
@@ -6630,7 +6673,7 @@ class Orchestrator:
         slug, pool = pick["slug"], pick["pool"]
         try:
             if prov == "claude":
-                self._seen_claude(slug, pool, hdr)
+                pool = pick["pool"] = self._seen_claude(slug, pool, hdr, pick.get("model"), pick.get("ua"))
             elif prov == "codex":
                 self._seen_codex(slug, hdr)
         except Exception as e:
@@ -6681,11 +6724,38 @@ class Orchestrator:
                 out.setdefault(name[:-3], {})["at_limit"] = v.lower() == "true"
         return out
 
-    def _seen_claude(self, slug: str, pool: str, hdr: dict) -> None:
+    def _learn_pool(self, pool: str, model: str, ua: str | None) -> None:
+        """このモデルには自分の枠がある、と覚える。残量の測り直しで同じモデルへ送るため。"""
+        with self._lock:
+            old = self._pools.get(pool) or {}
+            if old.get("model") == model and (old.get("ua") == ua or now() - (old.get("ts") or 0) < ORCH_POOL_RELEARN):
+                return
+            self._pools[pool] = {"model": model, "ua": ua, "ts": now()}
+            snap = dict(self._pools)
+            if not old:
+                # 初めて知った枠。長期トークンのアカウントは usage API で読めないので、次の周回で測る
+                slugs = {a["slug"] for a in self.view()["accounts"]
+                         if provider_of(a) == "claude" and is_long_lived(stored_oauth(a["slug"]))}
+                self._force |= slugs
+                self.reprobe |= slugs
+        with contextlib.suppress(OSError):
+            write_json(ORCH_POOLS_PATH, snap)
+        if not old:
+            log(f"server: モデル別の枠 {pool} を覚えました（{model}）")
+            self.wake.set()
+
+    def _seen_claude(self, slug: str, pool: str, hdr: dict, model: str | None = None,
+                     ua: str | None = None) -> str:
+        """応答ヘッダーの残量を覚える。このリクエストに掛かったモデル別の枠の名前を返す。"""
         wins = {n: d for n, d in self._windows(hdr).items() if "utilization" in d or "reset" in d}
         if not wins:
-            return
+            return pool
         extra = [n for n in wins if n not in ("5h", "7d")]
+        if len(extra) == 1 and model:
+            # 名前は usage API からしか分からなかった。長期トークンでは読めないので、モデルから作る
+            pool = pool or model_pool_name(model)
+            if pool:
+                self._learn_pool(pool, model, ua)
         with self._lock:
             u = dict(self._usage.get(slug) or {"ok": True, "five_hour": None, "seven_day": None, "scoped": []})
             u["scoped"] = [dict(x) for x in u.get("scoped") or []]
@@ -6710,6 +6780,7 @@ class Orchestrator:
                     blk["resets_at"] = d["reset"]
             u["seen"] = now()
             self._usage[slug] = u
+        return pool
 
     def _seen_codex(self, slug: str, hdr: dict) -> None:
         wins = []
@@ -6780,7 +6851,10 @@ class Orchestrator:
         if is_long_lived(stored_oauth(slug)):
             # 長期トークンは使用量 API を読めず、1 トークン送って測る。会話の応答で最近読めていれば送らない
             u = self._usage.get(slug) or {}
-            if u.get("ok") and now() - max(u.get("ts") or 0, u.get("seen") or 0) < LONG_PROBE_EVERY:
+            with self._lock:
+                forced = slug in self._force
+                self._force.discard(slug)
+            if not forced and u.get("ok") and now() - max(u.get("ts") or 0, u.get("seen") or 0) < LONG_PROBE_EVERY:
                 return
         try:
             p = probe(slug)
@@ -6790,8 +6864,14 @@ class Orchestrator:
         with self._lock:
             old = self._usage.get(slug) or {}
             if p.get("ok"):
+                scoped = list(p.get("scoped") or [])
+                if is_long_lived(stored_oauth(slug)):
+                    # 測れなかったモデル別の枠は、更新時刻が来るまで前の値を残す
+                    got = {sc.get("model") for sc in scoped}
+                    scoped += [sc for sc in old.get("scoped") or []
+                               if sc.get("model") not in got and _future(sc.get("resets_at"))]
                 self._usage[slug] = {"ok": True, "five_hour": p.get("five_hour"), "seven_day": p.get("seven_day"),
-                                     "scoped": p.get("scoped") or [], "metered": p.get("metered") or {},
+                                     "scoped": scoped, "metered": p.get("metered") or {},
                                      "ts": now()}
             elif p.get("dead"):
                 self._usage[slug] = {**old, "dead": True, "error": p.get("error"), "ts": now()}
@@ -7037,6 +7117,8 @@ class MagServer(RelayServer):
                            extra=("X-Magazine-Fallback: no-account",))
                 return
             tried.append(pick["slug"])
+            pick["ua"] = next((ln.split(":", 1)[1].strip() for ln in lines[1:]
+                               if ln.lower().startswith("user-agent:")), None)
             head = http_rewrite_head(f"{method} {target} HTTP/1.1", lines, self._swap(prov, pick, len(body)),
                                      drop=SERVER_DROP_HEADERS)
             try:
