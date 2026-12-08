@@ -14,6 +14,7 @@ from unittest import mock
 from test_mag import Base, mag
 
 FUTURE = (time.time() + 3600) * 1000
+PREPARE_SWITCH = mag.relay_prepare_switch
 
 
 def oauth(token, rt=None):
@@ -501,21 +502,24 @@ class OnOff(RelayBase):
         self.assertEqual(self.live, original)
         self.assertEqual(self.installed, [])
 
-    def test_repair_failure_removes_previously_installed_proxy(self):
+    def test_repair_timeout_keeps_previously_installed_proxy_and_can_recover(self):
         self.assertEqual(self.relay("on"), 0)
-        self.patch("relay_ensure_running", lambda prov: "synthetic-sensitive-service-error")
         records = []
         self.patch("log", records.append)
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(mag.relay_turn_on(operation="mag use repair"), 1)
-        self.assertFalse(mag.relay_enabled())
-        self.assertFalse(mag.relay_settings_installed())
-        self.assertEqual(mag.get_current("claude"), "main")
-        self.assertTrue(any("operation='mag use repair' step=service_start result=RuntimeError" in row
+        self.patch("relay_prepare_switch", PREPARE_SWITCH)
+        with mock.patch.object(mag, "relay_listening", return_value=False), \
+             mock.patch.object(mag, "relay_ensure_running", return_value="synthetic-sensitive-service-error"), \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mag.remote_auto("claude"), 0)
+        self.assertTrue(mag.relay_enabled())
+        self.assertTrue(mag.relay_settings_installed())
+        self.assertTrue(any("operation='mag auto repair' step=service_start result=RuntimeError" in row
                             for row in records))
-        self.assertTrue(any("operation='mag use repair' step=disable result=rollback" in row
+        self.assertTrue(any("operation='mag auto repair' step=keep_enabled result=service_start_failed" in row
                             for row in records))
         self.assertNotIn("synthetic-sensitive-service-error", "\n".join(records))
+        self.assertEqual(self.relay("on"), 0)
+        self.assertEqual(self.relay("off"), 0)
 
     def test_login_failure_removes_previously_installed_proxy(self):
         self.assertEqual(self.relay("on"), 0)

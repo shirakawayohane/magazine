@@ -3498,6 +3498,7 @@ def relay_turn_on(*, operation: str = "mag relay on") -> int:
         relay_audit("claude", operation, "certificates", type(e).__name__)
         print(T(f"✗ could not create the relay certificate: {e}", f"✗ 中継用の証明書を作れません: {e}"), file=sys.stderr)
         return 1
+    already_configured = relay_enabled() and relay_settings_installed()
     set_relay_enabled(True)        # 先に立てる: ログインを入れ替えても「使う枠」は動かさない
     step = "service_start"
     try:
@@ -3512,6 +3513,14 @@ def relay_turn_on(*, operation: str = "mag relay on") -> int:
         relay_settings_apply(True)
     except (RuntimeError, OSError) as e:
         relay_audit("claude", operation, step, type(e).__name__)
+        if step == "service_start" and already_configured:
+            # Running clients still point here. Keep the listener wanted so
+            # launchd/systemd and the supervisor can recover it.
+            relay_audit("claude", operation, "keep_enabled", "service_start_failed")
+            print(T(f"✗ Claude Code relay did not respond: {e}. It remains enabled for automatic recovery.",
+                    f"✗ Claude Code の中継が応答しません: {e}。中継は有効のまま自動復旧を待ちます。"),
+                  file=sys.stderr)
+            return 1
         relay_rollback("claude", operation)
         reconcile_current()
         print(T(f"✗ could not enable Claude Code relay: {e}", f"✗ Claude Code の中継を有効にできません: {e}"),
