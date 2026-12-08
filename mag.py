@@ -6217,6 +6217,21 @@ def server_key() -> str | None:
     return (kc_read(SERVER_SERVICE, "server") or {}).get("key")
 
 
+USE_KEY_PREFIX = "mgu_"
+USE_KEY_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+
+
+def server_use_keys() -> dict:
+    """会話を送ることだけができる鍵。{名前: {"key", "created_at"}}。
+
+    サーバーの鍵（mgz_…）はアカウントの追加・削除もできる。CI のように、他人の書いた
+    コードやプロンプトが動く場所へ置く鍵は、漏れても枠を使われるだけで済むものにする。
+    名前ごとに作るので、1 つを取り消しても接続中の PC やほかの利用先には影響しない。
+    """
+    saved = kc_read(SERVER_SERVICE, "use-keys")
+    return {n: v for n, v in saved.items() if isinstance(v, dict) and v.get("key")} if isinstance(saved, dict) else {}
+
+
 def remote_conf() -> dict | None:
     """接続先の magazine server の設定。繋いでいなければ None。"""
     if os.environ.get("MAGAZINE_SERVER_EXEC"):
@@ -6994,6 +7009,8 @@ class MagServer(RelayServer):
         self.conns = set()
         self._conns_lock = threading.Lock()
         self._key = (0.0, None)
+        self._use_keys = (0.0, {})     # 会話専用の鍵（鍵 → 名前）
+        self._use_seen = {}            # 名前 → 最後にログへ書いた時刻
 
     def server_ctx(self):
         return None                # TLS は使わない（ssh のトンネルか、信頼できる網の中で使う）
@@ -7030,7 +7047,8 @@ class MagServer(RelayServer):
                 log(f"server(codex): 枠の持ち主が変わったので接続を張り直させます（{c.slug} → {order[0]}）")
                 c.close()
 
-    def authorized(self, hdr: dict) -> bool:
+    def authorized(self, hdr: dict) -> str | None:
+        """この鍵でできること。"admin"（すべて）/ "use"（会話を送るだけ）/ None（通さない）。"""
         at, key = self._key
         if key is None or now() - at > 5.0:
             key = server_key()
@@ -7039,7 +7057,22 @@ class MagServer(RelayServer):
         auth = hdr.get("authorization", "")
         if not got and auth.lower().startswith("bearer "):
             got = auth[7:].strip()
-        return bool(key) and hmac.compare_digest(got.encode("utf-8", "replace"), key.encode("utf-8"))
+        raw = got.encode("utf-8", "replace")
+        if key and hmac.compare_digest(raw, key.encode("utf-8")):
+            return "admin"
+        if not got.startswith(USE_KEY_PREFIX):
+            return None
+        at, uses = self._use_keys
+        if now() - at > 5.0:
+            uses = {v["key"]: n for n, v in server_use_keys().items()}
+            self._use_keys = (now(), uses)
+        name = next((n for k, n in uses.items() if hmac.compare_digest(raw, k.encode("utf-8"))), None)
+        if name is None:
+            return None
+        if now() - self._use_seen.get(name, 0.0) > 3600.0:
+            self._use_seen[name] = now()
+            log(f"server: 会話専用の鍵 {name} からの接続")
+        return "use"
 
     def _handle(self, client, addr) -> None:
         ups = Upstreams()
@@ -7056,9 +7089,14 @@ class MagServer(RelayServer):
                 if path == SERVER_PREFIX + "/health":
                     http_reply(client, 200, {"magazine": VERSION, "server": True})
                     continue
-                if not self.authorized(hdr):
+                role = self.authorized(hdr)
+                if not role:
                     http_reply(client, 401, {"error": "bad or missing magazine key"},
                                extra=("X-Magazine-Fallback: unauthorized",), close=True)
+                    return
+                if role != "admin" and path.startswith(SERVER_PREFIX + "/"):
+                    http_reply(client, 403, {"error": "this key can only send conversations"},
+                               extra=("X-Magazine-Fallback: forbidden",), close=True)
                     return
                 if "upgrade" in hdr.get("connection", "").lower():
                     self.upgrade(client, method, target, lines, buf)
@@ -7289,6 +7327,34 @@ def cmd_server(args) -> int:
         srv.stop()
         return 0
     if action == "key":
+        name, revoke = getattr(args, "key_for", None), getattr(args, "revoke", None)
+        if name or revoke or getattr(args, "list_keys", False):
+            uses = server_use_keys()
+            if revoke:
+                if revoke not in uses:
+                    print(T(f"✗ no conversation-only key named {revoke}", f"✗ {revoke} という会話専用の鍵はありません"), file=sys.stderr)
+                    return 1
+                uses.pop(revoke)
+                kc_write(SERVER_SERVICE, "use-keys", uses)
+                log(f"server: 会話専用の鍵 {revoke} を取り消しました")
+                print(T(f"✓ revoked: {revoke}", f"✓ 取り消しました: {revoke}"))
+                return 0
+            if not name:
+                for n, v in sorted(uses.items()):
+                    print(f"{n}\t{time.strftime('%Y-%m-%d', time.localtime(v.get('created_at') or 0))}")
+                if not uses:
+                    print(T("(no conversation-only keys)", "（会話専用の鍵はありません）"), file=sys.stderr)
+                return 0
+            if not USE_KEY_NAME_RE.fullmatch(name):
+                print(T("✗ a key name is 1-32 characters of a-z, 0-9, - and _",
+                        "✗ 鍵の名前は a-z・0-9・-・_ の 1〜32 文字です"), file=sys.stderr)
+                return 1
+            if name not in uses or getattr(args, "rotate", False):
+                uses[name] = {"key": USE_KEY_PREFIX + secrets.token_urlsafe(32), "created_at": now()}
+                kc_write(SERVER_SERVICE, "use-keys", uses)
+                log(f"server: 会話専用の鍵 {name} を作りました")
+            print(uses[name]["key"])
+            return 0
         key = server_key()
         if getattr(args, "rotate", False) or not key:
             if key:
@@ -8886,6 +8952,13 @@ Registering (the alias is what you type from then on):
     a.add_argument("--bind", metavar="ADDR", help=T("address to listen on (default 127.0.0.1)", "待ち受けるアドレス（既定 127.0.0.1）"))
     a.add_argument("--port", type=int, help=T(f"port (default {SERVER_DEFAULT_PORT})", f"ポート（既定 {SERVER_DEFAULT_PORT}）"))
     a.add_argument("--rotate", action="store_true", help=T("with `key`: issue a new key", "`key` のとき: 鍵を作り直す"))
+    a.add_argument("--for", dest="key_for", metavar="NAME",
+                   help=T("with `key`: show (or create) a key that can only send conversations, e.g. for CI",
+                          "`key` のとき: 会話を送ることだけができる鍵を表示する（無ければ作る）。CI などに渡す用"))
+    a.add_argument("--revoke", metavar="NAME", help=T("with `key`: revoke a conversation-only key",
+                                                      "`key` のとき: 会話専用の鍵を取り消す"))
+    a.add_argument("--list", dest="list_keys", action="store_true",
+                   help=T("with `key`: list conversation-only keys", "`key` のとき: 会話専用の鍵の一覧"))
     a.set_defaults(func=cmd_server)
 
     a = sub.add_parser("connect", help=T("use the accounts on a magazine server from this machine",

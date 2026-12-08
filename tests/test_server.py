@@ -254,6 +254,31 @@ class Proxy(ServerBase):
             self.assertEqual(res.getheader("X-Magazine-Fallback"), "unauthorized")
         self.assertEqual(self.upstream.requests, [])
 
+    def test_a_conversation_only_key_sends_conversations_but_cannot_manage_accounts(self):
+        # CI holds this key: code and prompts written by others run next to it.
+        srv = self.serve(self.orchestrator(a=usage(10, 5)))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(mag.cmd_server(argparse.Namespace(action="key", key_for="ci")), 0)
+        key = out.getvalue().strip()
+        self.assertTrue(key.startswith("mgu_"))
+        self.assertNotEqual(key, KEY)
+        res, _ = self.post(key=key)
+        self.assertEqual(res.status, 200)
+        self.assertEqual(self.upstream.tokens(), ["sk-ant-oat-a"])
+        for path in ("/_magazine/info", "/_magazine/cli", "/_magazine/agy"):
+            res, _ = self.post(key=key, path=path)
+            self.assertEqual((res.status, res.getheader("X-Magazine-Fallback")), (403, "forbidden"), path)
+        # Asking again shows the same key; revoking it ends its use without touching the server key.
+        again = io.StringIO()
+        with contextlib.redirect_stdout(again):
+            mag.cmd_server(argparse.Namespace(action="key", key_for="ci"))
+            mag.cmd_server(argparse.Namespace(action="key", revoke="ci"))
+        self.assertEqual(again.getvalue().splitlines()[0], key)
+        srv._use_keys = (0.0, {})
+        self.assertEqual(self.post(key=key)[0].status, 401)
+        self.assertEqual(self.post()[0].status, 200)
+
     def test_only_conversation_requests_are_served(self):
         self.serve(self.orchestrator(a=usage(10, 5)))
         res, _ = self.post(path="/claude/api/oauth/profile")

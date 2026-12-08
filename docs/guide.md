@@ -416,6 +416,33 @@ Anyone holding the key can spend the usage of every account on the server, and c
 or remove accounts; they cannot read the stored credentials through the server, except
 Antigravity sign-ins, which are handed to clients by design.
 
+### CI and other places that only send conversations
+
+A CI job does not need magazine installed, and should not hold the server key: code and
+prompts written by other people run next to it. Give it a *conversation-only* key
+instead. Such a key can send Claude and Codex conversations and nothing else; every
+`/_magazine/…` request with it is refused with 403.
+
+```sh
+mag server key --for ci          # prints the key named "ci" (creates it the first time)
+mag server key --list            # names and creation dates
+mag server key --revoke ci       # ends that key only; connected machines are unaffected
+mag server key --for ci --rotate # replaces it
+```
+
+Claude Code needs two environment variables and no sign-in of its own:
+
+```sh
+ANTHROPIC_BASE_URL=https://my-server.example/claude
+CLAUDE_CODE_OAUTH_TOKEN=mgu_…
+```
+
+The job then draws on every account on the server, chosen per request by the same
+rules as for a connected machine, so it keeps working for as long as one account has
+usage left. There is no local sign-in to fall back on: when the server has no usable
+account the request fails with 503. Features that need a Claude account of the job's
+own (claude.ai connectors, Artifacts) are unavailable in this mode.
+
 The server runs in the same supervised service as the relay (`com.magazine.relay` on
 macOS, `magazine-relay.service` on Linux). Where no service manager is available, keep
 `mag server run` running instead. On the server machine itself, `mag watch` and the
