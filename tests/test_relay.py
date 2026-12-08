@@ -151,6 +151,74 @@ class RelayLifecycle(Base):
         third.settimeout(2)
         self.assertIn(b"405 Method Not Allowed", third.recv(1024))
 
+    def test_a_full_relay_still_answers_the_health_check(self):
+        # 2026-12-09: 64 本が埋まると生存確認が時間切れになり、起動前の点検が中継を OFF にした
+        with mock.patch.object(mag.RelayServer, "MAX_CONNECTIONS", 1):
+            srv = self.server()
+        records = []
+        self.patch("log", records.append)
+        srv.start()
+        addr = srv.sock.getsockname()
+        held = socket.create_connection(addr, timeout=2)
+        self.addCleanup(held.close)
+        queued = socket.create_connection(addr, timeout=2)
+        self.addCleanup(queued.close)
+        queued.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        self.assertTrue(mag._relay_is_listening(addr[1], "claude", 2.0))
+        self.assertTrue(mag._relay_is_listening(addr[1], "claude", 2.0))
+        full = [row for row in records if "同時接続が上限（1 本）" in row]
+        self.assertEqual(len(full), 1)
+        held.close()
+        queued.settimeout(2)
+        self.assertIn(b"405 Method Not Allowed", queued.recv(1024))
+
+    def test_more_waiting_connections_than_the_relay_keeps_are_closed(self):
+        with mock.patch.object(mag.RelayServer, "MAX_CONNECTIONS", 1), \
+             mock.patch.object(mag.RelayServer, "MAX_WAITING", 1):
+            srv = self.server()
+        srv.start()
+        addr = srv.sock.getsockname()
+        holding = socket.create_connection(addr, timeout=2)
+        self.addCleanup(holding.close)
+        waiting = socket.create_connection(addr, timeout=2)
+        self.addCleanup(waiting.close)
+        waiting.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        until = time.monotonic() + 2
+        while srv._waiting.acquire(blocking=False):      # 2 本目が待ちに入るまで
+            srv._waiting.release()
+            self.assertLess(time.monotonic(), until)
+            time.sleep(0.01)
+        refused = socket.create_connection(addr, timeout=2)
+        self.addCleanup(refused.close)
+        refused.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        refused.settimeout(2)
+        self.assertEqual(refused.recv(1024), b"")
+
+    def test_the_connection_limit_fits_the_files_this_process_may_open(self):
+        with mock.patch.object(mag, "fd_limit", return_value=256):
+            self.assertEqual(mag.RelayServer(0).limit, 32)
+        with mock.patch.object(mag, "fd_limit", return_value=10 ** 6):
+            self.assertEqual(mag.RelayServer(0).limit, mag.RelayServer.MAX_CONNECTIONS)
+        self.assertGreater(mag.RelayServer.MAX_CONNECTIONS, 64)
+        # Claude Code と Codex の中継が同時に埋まり、待ちも埋まっても、開けるファイル数に収まる
+        srv = mag.RelayServer
+        self.assertLessEqual(srv.FD_SHARES * (srv.MAX_CONNECTIONS * 3 + srv.MAX_WAITING) + 64, srv.FD_WANT)
+
+    def test_a_connection_is_not_kept_waiting_for_a_slot_forever(self):
+        with mock.patch.object(mag.RelayServer, "MAX_CONNECTIONS", 1):
+            srv = self.server()
+        srv.WAIT_FOR_SLOT = 0.2
+        srv.start()
+        addr = srv.sock.getsockname()
+        holding = socket.create_connection(addr, timeout=2)
+        self.addCleanup(holding.close)
+        waiting = socket.create_connection(addr, timeout=2)
+        self.addCleanup(waiting.close)
+        waiting.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        waiting.settimeout(3)
+        self.assertEqual(waiting.recv(1024), b"")
+        self.assertTrue(mag._relay_is_listening(addr[1], "claude", 2.0))
+
     def test_intercept_disconnect_unblocks_upstream_reader(self):
         srv = self.server()
         client, client_peer = socket.socketpair()

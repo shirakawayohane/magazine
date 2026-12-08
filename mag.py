@@ -5137,6 +5137,15 @@ def _relay_health_reply(client, head: bytes, prov: str) -> bool:
     return True
 
 
+def _relay_is_health_check(client) -> bool:
+    """届いた要求が生存確認かどうかを、読み取らずに先頭だけ見て答える。"""
+    try:
+        client.settimeout(2)
+        return client.recv(64, socket.MSG_PEEK).startswith(b"GET /_magazine/health ")
+    except OSError:
+        return False
+
+
 def _relay_is_listening(port: int, prov: str, timeout: float) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout) as client:
@@ -5147,10 +5156,37 @@ def _relay_is_listening(port: int, prov: str, timeout: float) -> bool:
         return False
 
 
+def fd_limit(want: int) -> int:
+    """このプロセスが開けるファイル数の上限を want まで引き上げ、実際の上限を返す。"""
+    try:
+        import resource
+    except ImportError:
+        return want                    # Windows: この上限は無い
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (ValueError, OSError):
+        return 256
+    goal = want if hard == resource.RLIM_INFINITY else min(hard, want)
+    if soft != resource.RLIM_INFINITY and soft < goal:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (goal, hard))
+            soft = goal
+        except (ValueError, OSError):
+            pass
+    return want if soft == resource.RLIM_INFINITY else soft
+
+
 class RelayServer:
-    # Two sockets per tunnel: leave room under a 256-FD limit for the watcher,
-    # credential helpers and the listening socket (64 * 2 = 128 descriptors).
-    MAX_CONNECTIONS = 64
+    # HTTPS_PROXY は Claude Code のすべての通信（会話のほか MCP・計測・更新確認）をここへ通し、
+    # 接続は張ったまま保たれる。セッションを数十個開くと 64 本はすぐ埋まり、埋まると生存確認にも
+    # 答えられなかった（2026-12-09、起動から 4 分で 64 本に達した）。
+    MAX_CONNECTIONS = 1024
+    MAX_WAITING = 128           # 上限に達したとき、空きを待たせておく接続の数
+    WAIT_FOR_SLOT = 30.0        # 空きを待たせる秒数。過ぎたら閉じる（相手が繋ぎ直す）
+    FD_WANT = 8192              # このプロセスが開けるファイル数（macOS が許すのは 10240 まで）
+    FD_SHARES = 2               # 同じプロセスで動く中継の数（Claude Code と Codex）で分ける
+    FDS_PER_CONNECTION = 4      # 手元の相手、直接の上流、magazine server、余裕 1
+    FULL_NOTE_EVERY = 600.0
     host = "127.0.0.1"
 
     def __init__(self, port: int, auth: RelayAuth | None = None):
@@ -5159,7 +5195,12 @@ class RelayServer:
         self.sock = None
         self.thread = None
         self._server_ctx = None
-        self._slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
+        # 上限を引き上げられなかったとき（256 のまま）は 32 本になる
+        room = fd_limit(self.FD_WANT) // self.FD_SHARES
+        self.limit = max(1, min(self.MAX_CONNECTIONS, room // self.FDS_PER_CONNECTION))
+        self._slots = threading.BoundedSemaphore(self.limit)
+        self._waiting = threading.BoundedSemaphore(max(1, min(self.MAX_WAITING, self.limit)))
+        self._full_noted = 0.0
 
     def server_ctx(self):
         if self._server_ctx is None:
@@ -5198,33 +5239,65 @@ class RelayServer:
     def _accept_loop(self, listener) -> None:
         try:
             while self.sock is listener:
-                if not self._slots.acquire(timeout=0.5):
-                    continue
-                dispatched = False
+                # 上限に達していても受け取る: 生存確認には答え、ほかは空きを待たせる。
+                # 受け取らずに待たせると、生存確認が時間切れになり「中継が死んだ」と見なされる。
+                dispatched = held = False
                 c = None
                 try:
                     c, addr = listener.accept()
-                    threading.Thread(target=self._serve_client, args=(c, addr), daemon=True).start()
+                    held = self._slots.acquire(blocking=False)     # 届いた順に枠を渡す
+                    threading.Thread(target=self._serve_client, args=(c, addr, listener, held),
+                                     daemon=True).start()
                     dispatched = True
                 except socket.timeout:
                     continue
                 except OSError:
                     break
+                except RuntimeError:      # スレッドをこれ以上作れない: この接続だけ諦める
+                    continue
                 finally:
                     if not dispatched:
                         _relay_close(c)
-                        self._slots.release()
+                        if held:
+                            self._slots.release()
         finally:
             # A failed accept must not leave a dead listener occupying the port.
             if self.sock is listener:
                 self.sock = None
             _relay_close(listener)
 
-    def _serve_client(self, client, addr) -> None:
+    def _serve_client(self, client, addr, listener=None, held=None) -> None:
+        if held is None:
+            held = self._slots.acquire(blocking=False)
         try:
+            if not held:
+                if _relay_is_health_check(client):
+                    self._handle(client, addr)
+                    return
+                held = self._wait_for_slot(listener)
+                if not held:
+                    return
             self._handle(client, addr)
         finally:
-            self._slots.release()
+            _relay_close(client)
+            if held:
+                self._slots.release()
+
+    def _wait_for_slot(self, listener) -> bool:
+        """空きが出るまで待つ。待つ接続が多すぎる、待ちきれない、中継が止まった、のときは False。"""
+        if not self._waiting.acquire(blocking=False):
+            return False
+        try:
+            if now() - self._full_noted > self.FULL_NOTE_EVERY:
+                self._full_noted = now()
+                log(f"relay: 同時接続が上限（{self.limit} 本）に達しました。空くまで新しい接続を待たせます")
+            until = time.monotonic() + self.WAIT_FOR_SLOT
+            while self.sock is listener and time.monotonic() < until:
+                if self._slots.acquire(timeout=0.5):
+                    return True
+            return False
+        finally:
+            self._waiting.release()
 
     def _handle(self, client, addr) -> None:
         upstream = None
@@ -7097,13 +7170,7 @@ class MagServer(RelayServer):
         return None                # TLS は使わない（ssh のトンネルか、信頼できる網の中で使う）
 
     def start(self) -> None:
-        with contextlib.suppress(Exception):
-            import resource        # 接続 1 本が上流も含め数個の FD を使う
-            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-            want = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
-            if soft < want:
-                resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
-        super().start()
+        super().start()            # 開けるファイル数は RelayServer が引き上げている
         threading.Thread(target=self._loop, name="mag-server-loop", daemon=True).start()
 
     def _loop(self) -> None:
