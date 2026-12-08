@@ -105,6 +105,7 @@ class ServerBase(Base):
         mag._REMOTE_PAYING.clear()
         mag.RemoteLink._down_until = 0.0
         mag.RemoteLink._warned = {}
+        self.patch("REMOTE_RETRY_WAITS", ())      # tests that want the wait for a restarting server set it
 
     def orchestrator(self, **readings):
         self.readings.update(readings)
@@ -462,9 +463,22 @@ class ClientRelay(ServerBase):
         self.assertEqual(body, b'{"ok":true}')
 
     def test_a_credential_the_caller_chose_is_left_alone(self):
+        logged = []
+        self.patch("log", logged.append)
+        mag._REMOTE_DIRECT.clear()
         self.ask(token="sk-ant-oat-something-else")
         self.assertEqual(self.direct.tokens(), ["sk-ant-oat-something-else"])
         self.assertEqual(self.upstream.requests, [])
+        self.ask(token="sk-ant-oat-something-else")
+        self.assertEqual(len([m for m in logged if "サーバーへ回さず" in m]), 1)   # a trace, not one line per request
+
+    def test_a_server_key_that_cannot_be_read_for_a_moment_is_kept(self):
+        self.ask()
+        self._kc.pop((mag.SERVER_SERVICE, "client"))                  # the keychain does not answer
+        mag._REMOTE_KEY[0] = 0.0
+        res, body = self.ask()
+        self.assertEqual(body, b'{"ok":true}')
+        self.assertEqual(self.direct.requests, [])
 
     def test_an_unreachable_server_falls_back_to_the_local_login(self):
         self.srv.stop()
@@ -472,6 +486,31 @@ class ClientRelay(ServerBase):
         self.assertEqual((res.status, body), (200, b'{"direct":true}'))
         self.assertEqual(self.direct.tokens(), [self.LOCAL])
         self.assertEqual(self.direct.requests[0]["target"], "/v1/messages?beta=true")
+
+    def test_a_server_that_is_restarting_is_waited_for_instead_of_spending_the_local_login(self):
+        self.patch("REMOTE_RETRY_WAITS", (0.05,))
+        answers = [response(502, b"bad gateway"),                     # what the tunnel answers while the server is down
+                   response(headers=("X-Magazine-Account: b",))]
+        restarting = FakeUpstream(lambda req: answers.pop(0))
+        self.addCleanup(restarting.close)
+        with mag.edit_state() as s:
+            s["remote"] = {"url": f"http://127.0.0.1:{restarting.port}"}
+        res, body = self.ask()
+        self.assertEqual((res.status, body), (200, b'{"ok":true}'))
+        self.assertEqual(len(restarting.requests), 2)
+        self.assertEqual(self.direct.requests, [])                    # a local login at its limit would have failed for good
+
+    def test_a_server_that_stays_down_falls_back_and_is_left_alone_for_a_while(self):
+        self.patch("REMOTE_RETRY_WAITS", (0.05,))
+        down = FakeUpstream(lambda req: response(502, b"bad gateway"))
+        self.addCleanup(down.close)
+        with mag.edit_state() as s:
+            s["remote"] = {"url": f"http://127.0.0.1:{down.port}"}
+        res, body = self.ask()
+        self.assertEqual(body, b'{"direct":true}')
+        self.assertEqual(len(down.requests), 2)
+        self.ask()
+        self.assertEqual(len(down.requests), 2)                       # not asked again for every request
 
     def test_no_usable_account_on_the_server_falls_back_to_the_local_login(self):
         for slug in ("a", "b", "c"):
@@ -661,6 +700,49 @@ class RemoteCommands(ServerBase):
             mag.login_register("claude", "mine", oauth("mine"), {"email": "mine@example.com"})
         self.assertNotIn("lent", mag.find_account(slug))
         self.assertEqual(self._kc[(mag.MAG_SERVICE, slug)]["claudeAiOauth"]["refreshToken"], "rt-mine")
+
+    def test_the_servers_own_codex_sign_in_is_renewed_before_it_expires_without_a_conversation(self):
+        import base64
+
+        def auth(rt, exp_in):
+            claims = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + exp_in}).encode()).decode().rstrip("=")
+            return {"tokens": {"access_token": f"h.{claims}.s", "refresh_token": rt, "account_id": "acct"}}
+
+        for slug in ("own-soon", "own-later", "lent-soon"):
+            self.add_account(slug, provider="codex")
+        accs = mag.accounts()
+        next(a for a in accs if a["slug"] == "lent-soon")["lent"] = "laptop"
+        mag.save_accounts(accs)
+        for slug, days in (("own-soon", 1), ("own-later", 9), ("lent-soon", 1)):
+            mag.codex_store_auth(slug, auth(f"rt-{slug}", days * DAY))
+        renewed = []
+
+        def refresh(a, timeout=20):
+            renewed.append(a["tokens"]["refresh_token"])
+            return auth(a["tokens"]["refresh_token"] + "-next", 10 * DAY), None
+        self.patch("codex_refresh", refresh)
+        orch = self.orchestrator()
+        orch._codex_auth._tokens["own-soon"] = ("stale", "acct", time.time() + DAY)
+        orch.renew_codex()
+        self.assertEqual(renewed, ["rt-own-soon"])                    # not the one with days left, not the lent one
+        self.assertEqual(mag.codex_stored_auth("own-soon")["tokens"]["refresh_token"], "rt-own-soon-next")
+        self.assertNotIn("own-soon", orch._codex_auth._tokens)        # the next conversation uses the new token
+        orch.renew_codex()
+        self.assertEqual(renewed, ["rt-own-soon"])                    # renewed once: it is no longer due
+
+    def test_a_codex_sign_in_that_cannot_be_renewed_is_reported_once_an_hour(self):
+        import base64
+        claims = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + DAY}).encode()).decode().rstrip("=")
+        self.add_account("cx", provider="codex")
+        mag.codex_store_auth("cx", {"tokens": {"access_token": f"h.{claims}.s", "refresh_token": "rt", "account_id": "acct"}})
+        self.patch("codex_refresh", lambda a, timeout=20: (None, "refresh token expired"))
+        logged = []
+        self.patch("log", logged.append)
+        orch = self.orchestrator()
+        orch.renew_codex()
+        orch.renew_codex()
+        self.assertEqual(len([m for m in logged if "更新できません" in m]), 1)
+        self.assertEqual(mag.codex_stored_auth("cx")["tokens"]["refresh_token"], "rt")
 
     def test_a_lent_codex_sign_in_keeps_no_refresh_token(self):
         with contextlib.redirect_stdout(io.StringIO()):

@@ -4880,6 +4880,57 @@ def relay_peer_is_claude(client_port: int) -> bool:
 
 
 # ── 差し替えの判断 ──
+class OwnLogin:
+    """届いた認証が、この PC のログインのものかを見分ける。
+
+    ログインのトークンは入れ替わる。入れ替わった後も、古い方を持ったまま送ってくる
+    セッションがありうる。どちらもこの PC のログインなので、少し前までログインだった
+    トークンも本人のものとして扱う。ログインを読めなかったとき（キーチェーンが
+    一時的に応答しない）は、覚えているものを使い続ける。どちらも、見分けに失敗すると
+    会話が黙って別の経路（この PC のログインの枠）へ流れるため。
+    """
+
+    RECHECK = 1.0
+    KEEP = 12 * 3600.0
+
+    def __init__(self, read):
+        self._read = read              # いまのログインの access token を返す。読めなければ None
+        self._lock = threading.Lock()
+        self._live = None
+        self._old = {}                 # 入れ替わる前のトークン -> 入れ替わりに気づいた時刻
+        self._at = 0.0                 # 最後に読みに行った時刻
+        self._noted = set()
+
+    def _was(self, token: str) -> bool:
+        if now() - self._old.get(token, 0.0) >= self.KEEP:
+            return False
+        if token not in self._noted:
+            self._noted.add(token)
+            log("relay: 入れ替わる前のログインで送られた会話も、この PC のログインとして扱います")
+        return True
+
+    def has(self, token: str) -> bool:
+        with self._lock:
+            if token == self._live:
+                return True
+            if now() - self._at < self.RECHECK:
+                return self._was(token)
+            self._at = now()
+        try:
+            live = self._read()
+        except Exception:
+            live = None
+        with self._lock:
+            if live and live != self._live:
+                if self._live:
+                    self._old[self._live] = now()
+                self._live = live
+                self._old.pop(live, None)
+            self._old = {t: at for t, at in self._old.items() if now() - at < self.KEEP}
+            self._noted &= set(self._old)
+            return token == self._live or self._was(token)
+
+
 class RelayAuth:
     """会話リクエストの認証を、どのトークンに差し替えるか決める。
 
@@ -4888,25 +4939,14 @@ class RelayAuth:
     わざわざ選んだものなので触らない。
     """
 
-    LIVE_RECHECK = 1.0
-
     def __init__(self):
         self._lock = threading.Lock()
-        self._live = (None, 0.0)          # (accessToken, 読んだ時刻)
+        self._own = OwnLogin(lambda: (current_oauth() or {}).get("accessToken"))
         self._tokens = {}                 # slug -> (accessToken, 期限)
         self._warned = {}
 
     def _is_live(self, token: str) -> bool:
-        with self._lock:
-            live, at = self._live
-        if token == live:
-            return True
-        if now() - at < self.LIVE_RECHECK:
-            return False
-        live = (current_oauth() or {}).get("accessToken")
-        with self._lock:
-            self._live = (live, now())
-        return token == live
+        return self._own.has(token)
 
     def token_for(self, slug: str) -> str | None:
         with self._lock:
@@ -5574,6 +5614,7 @@ def relay_listening(timeout: float = 1.0) -> bool:
 CODEX_UPSTREAM = "chatgpt.com"
 CODEX_RELAY_PREFIX = "/backend-api/codex"
 CODEX_RELAY_MARK = "# added by magazine: Codex usage relay (`mag main clear codex` removes it)"
+CODEX_RENEW_BEFORE = 2 * 86400.0   # サーバーが持つ Codex のログインを、期限のこれだけ前に更新する
 CODEX_FAIL_HOLD = 600          # 予備が 401/403 を返したら、この秒数はメインのまま通す
 CODEX_IDLE_CLOSE = 3.0         # 枠の持ち主が変わった接続は、この秒数無通信になったら閉じる
 
@@ -5614,6 +5655,23 @@ def codex_fresh_locked(slug: str, verify: bool = False) -> tuple[dict | None, st
         return codex_ensure_fresh(slug, auth, verify=verify)
 
 
+def codex_renew_locked(slug: str) -> tuple[bool, str | None]:
+    """期限が近い保管庫の認証を更新する。(更新したか, 失効理由)。
+
+    会話が来たときの更新（期限の 5 分前）だけでは、Codex を使わない間 refresh token が
+    使われずに古くなり、使おうとしたときに初めて失効に気づく。アクセストークンの期限
+    （2026-12 の実測で 10 日）の CODEX_RENEW_BEFORE 前に、会話を待たずに更新する。
+    """
+    with file_lock(os.path.join(ROOT, "locks", f"codex-refresh-{slug}.lock")):
+        auth = codex_stored_auth(slug)
+        tok = (auth or {}).get("tokens") or {}
+        exp = jwt_claims(tok.get("access_token") or "").get("exp")
+        if not tok.get("refresh_token") or not exp or exp - now() >= CODEX_RENEW_BEFORE:
+            return False, None
+        _auth, dead, checked = codex_ensure_fresh(slug, auth, verify=True)
+        return bool(checked and not dead), dead
+
+
 class CodexRelayAuth:
     """Codex の会話リクエストを、どのアカウントの認証で送るか決める。"""
 
@@ -5623,7 +5681,7 @@ class CodexRelayAuth:
         self._main_id = (None, None, 0.0)   # (main slug, account id, 読んだ時刻)
         self._failed = {}          # slug -> この時刻まで使わない
         self._warned = {}
-        self._live = (None, 0.0)   # (auth.json の access token, 読んだ時刻)
+        self._own = OwnLogin(lambda: ((codex_live_auth() or {}).get("tokens") or {}).get("access_token"))
 
     def _is_live(self, token: str) -> bool:
         """届いた認証が auth.json のログイン（メイン）そのものか。
@@ -5631,16 +5689,7 @@ class CodexRelayAuth:
         アカウント番号だけでは、ログインを持たない別のプロセス（同じ Mac の別ユーザー
         を含む）が予備の枠を使えてしまう。メインのトークンを持っている者だけを通す。
         """
-        with self._lock:
-            live, at = self._live
-        if token == live:
-            return True
-        if now() - at < 1.0:
-            return False
-        live = ((codex_live_auth() or {}).get("tokens") or {}).get("access_token")
-        with self._lock:
-            self._live = (live, now())
-        return bool(live) and token == live
+        return self._own.has(token)
 
     def main_account_id(self, main: str) -> str | None:
         with self._lock:
@@ -6196,7 +6245,9 @@ ORCH_VIEW_TTL = 1.0
 ORCH_HOLD_AUTH = 600.0         # 401/403 を返したアカウントを外しておく秒数
 ORCH_HOLD_UNKNOWN = 300.0      # 429 で復帰時刻が分からないとき
 ORCH_RL_PREFIX = "anthropic-ratelimit-unified-"
-REMOTE_DOWN_HOLD = 5.0         # サーバーに届かなかった直後、試さずに直接送る秒数
+REMOTE_DOWN_HOLD = 30.0        # 待っても届かなかった直後、試さずに直接送る秒数
+REMOTE_RETRY_WAITS = (1.0, 2.0, 3.0)   # サーバーが一時的に応答しないとき、直接送る前に待って送り直す間隔
+REMOTE_GATEWAY_DOWN = (502, 503, 504, 520, 521, 522, 523, 524, 530)   # 途中の機器が「サーバーが応答しない」と返す状態
 
 
 def server_conf() -> dict:
@@ -6508,6 +6559,7 @@ class Orchestrator:
         self._used = {}            # slug -> 最後に選んだ時刻
         self._recorded = {}        # slug -> state へ残量を書いた時刻
         self._asked = {}           # slug -> 残量を取りに行った時刻
+        self._renew_failed = {}    # slug -> Codex のログインの更新に失敗した時刻
         self._polled = 0.0
         self._claude_auth = RelayAuth()
         self._codex_auth = CodexRelayAuth()
@@ -6891,7 +6943,27 @@ class Orchestrator:
             elif p.get("dead"):
                 self._usage[slug] = {**old, "dead": True, "error": p.get("error"), "ts": now()}
 
+    def renew_codex(self) -> None:
+        """自前の Codex のログインを、会話が来なくても期限の前に更新する。借り物は貸した PC が更新する。"""
+        for a in accounts():
+            slug = a["slug"]
+            if provider_of(a) != "codex" or a.get("lent") or now() - self._renew_failed.get(slug, 0.0) < 3600:
+                continue
+            try:
+                done, dead = codex_renew_locked(slug)
+            except Exception as e:
+                done, dead = False, f"{type(e).__name__}: {e}"
+            if dead:
+                self._renew_failed[slug] = now()
+                log(f"server: {slug} のログインを更新できません（{dead}）。"
+                    f"`mag login codex {self.label(slug)}` で入れ直すまで、期限が来ると使えなくなります")
+            elif done:
+                with self._codex_auth._lock:
+                    self._codex_auth._tokens.pop(slug, None)
+                log(f"server: {slug} のログインを更新しました")
+
     def poll(self) -> None:
+        self.renew_codex()
         accs = accounts()
         threads = [threading.Thread(target=self.refresh, args=(a["slug"],), daemon=True)
                    for a in accs if provider_of(a) == "claude"]
@@ -7451,7 +7523,13 @@ _REMOTE_KEY = [0.0, None]
 def remote_key() -> str:
     """接続先の鍵（キーチェーンを毎回引かないよう、少しの間だけ覚えておく）。"""
     if _REMOTE_KEY[1] is None or now() - _REMOTE_KEY[0] > 30.0:
-        _REMOTE_KEY[:] = [now(), (kc_read(SERVER_SERVICE, "client") or {}).get("key") or ""]
+        key = (kc_read(SERVER_SERVICE, "client") or {}).get("key") or ""
+        if key or not _REMOTE_KEY[1]:
+            _REMOTE_KEY[:] = [now(), key]
+        else:
+            # 読めなかっただけかもしれない（切断したなら接続先の設定も消えている）。鍵を空にすると
+            # 会話が黙ってこの PC のログインの枠へ流れるので、覚えている鍵を使い、すぐ読み直す
+            _REMOTE_KEY[0] = now() - 28.0
     return _REMOTE_KEY[1]
 
 
@@ -7544,6 +7622,23 @@ def remote_note_paying(prov: str, label: str, pool: str) -> None:
             s.setdefault("remote_paying", {}).setdefault(prov, {})[pool] = {"label": label, "at": now()}
 
 
+_REMOTE_DIRECT = {}
+
+
+def remote_note_direct(prov: str, why: str) -> None:
+    """サーバーに繋いでいるのに、会話をサーバーへ回さなかった。理由ごとに 1 時間に 1 回、件数を残す。
+
+    回さないこと自体は正しい場合がある（送り主が自分で選んだ認証）。ただ記録が無いと、
+    この PC のログインの枠が減った理由を後から調べられない。
+    """
+    count, at = _REMOTE_DIRECT.get((prov, why), (0, 0.0))
+    count += 1
+    if now() - at > 3600:
+        log(f"remote[{prov}]: 会話をサーバーへ回さずに送りました（{why}、前回の記録から {count} 件）")
+        count, at = 0, now()
+    _REMOTE_DIRECT[(prov, why)] = (count, at)
+
+
 # ── クライアント側: 中継の経路（会話だけをサーバーへ、ほかは直接） ──
 def remote_send(client, ups: Upstreams, link: RemoteLink, prov: str, method: str, target: str,
                 lines: list, body: bytes, length: str | None) -> bool:
@@ -7555,13 +7650,20 @@ def remote_send(client, ups: Upstreams, link: RemoteLink, prov: str, method: str
     head = http_rewrite_head(f"{method} {link.base}/{prov}{target} HTTP/1.1", lines,
                              {"host": f"Host: {link.hostport}", "authorization": f"Authorization: Bearer {link.key}",
                               "content-length": length, "transfer-encoding": None, "expect": None})
-    try:
-        sock, rhead, status, rhdr, rbuf = http_exchange(ups, "server", link.connect, head, body)
-    except (OSError, EOFError, ValueError) as e:
-        link.fallback(T("cannot reach it", "届きません") + f": {type(e).__name__}", hold=REMOTE_DOWN_HOLD)
-        return False
-    label = rhdr.get("x-magazine-account")
-    if not label:
+    # サーバーの再起動は数秒で終わる。その間に来た会話をこの PC のログインへ回すと、そのログインが
+    # 上限に達しているとき 429（待っても直らない失敗）になる。短く待ってサーバーへ送り直す。
+    for wait in (*REMOTE_RETRY_WAITS, None):
+        try:
+            sock, rhead, status, rhdr, rbuf = http_exchange(ups, "server", link.connect, head, body)
+        except (OSError, EOFError, ValueError) as e:
+            if wait is not None:
+                time.sleep(wait)
+                continue
+            link.fallback(T("cannot reach it", "届きません") + f": {type(e).__name__}", hold=REMOTE_DOWN_HOLD)
+            return False
+        label = rhdr.get("x-magazine-account")
+        if label:
+            break
         # サーバー自身の返事（使える枠が無い・鍵が違う）か、途中の機器の返事
         try:
             reuse, framed, rbuf = http_relay_body(sock, _Sink(), rbuf, method, status, rhdr)
@@ -7569,8 +7671,12 @@ def remote_send(client, ups: Upstreams, link: RemoteLink, prov: str, method: str
             reuse = False
         if not reuse or not framed or rbuf:
             ups.drop("server")
-        why = rhdr.get("x-magazine-fallback") or f"HTTP {status}"
-        link.fallback(why, hold=60.0 if why == "unauthorized" else 0.0)
+        why = rhdr.get("x-magazine-fallback")
+        down = not why and status in REMOTE_GATEWAY_DOWN
+        if down and wait is not None:
+            time.sleep(wait)
+            continue
+        link.fallback(why or f"HTTP {status}", hold=60.0 if why == "unauthorized" else REMOTE_DOWN_HOLD if down else 0.0)
         return False
     remote_note_paying(prov, urllib.parse.unquote(label), urllib.parse.unquote(rhdr.get("x-magazine-pool") or ""))
     client.sendall(http_strip_headers(rhead, "x-magazine-"))
@@ -7602,7 +7708,8 @@ def remote_upgrade(client, buf: bytes, prov: str, link: RemoteLink | None, first
                     _relay_close(up)
                     up = None
             except (OSError, EOFError, ValueError) as e:
-                link.fallback(T("cannot reach it", "届きません") + f": {type(e).__name__}", hold=REMOTE_DOWN_HOLD)
+                # ここでは全体を止めない（hold なし）。止めると、その間の Claude の会話まで直接送られる
+                link.fallback(T("cannot reach it", "届きません") + f": {type(e).__name__}")
                 _relay_close(up)
                 up = None
         if up is None:
@@ -7644,7 +7751,10 @@ def remote_relay_loop(client, buf: bytes, prov: str, is_live, connect_direct) ->
             bearer = bearer[7:] if bearer.lower().startswith("bearer ") else None
             mine = (method == "POST" and target.startswith(RELAY_SWAP_PREFIX)) if prov == "claude" \
                 else target.startswith(CODEX_RELAY_PREFIX + "/")
-            swap = bool(mine and bearer and link and link.key and is_live(bearer))
+            ours = bool(mine and bearer and link and is_live(bearer))
+            swap = bool(ours and link.key)
+            if mine and bearer and link and not swap:
+                remote_note_direct(prov, "サーバーの鍵を読めない" if ours else "この PC のログインではない認証")
             first = f"{method} {target} HTTP/1.1"
             if "upgrade" in hdr.get("connection", "").lower():
                 remote_upgrade(client, buf, prov, link if swap else None, first, target, lines, host, connect_direct)

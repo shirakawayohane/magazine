@@ -219,8 +219,25 @@ class SwapDecision(RelayBase):
     def test_main_token_refreshed_by_claude_code_is_recognised(self):
         self.assertEqual(self.swapped_to(), "sk-ant-oat-spare")
         self.live["accessToken"] = "sk-ant-oat-main2"
-        self.auth._live = (self.auth._live[0], 0)     # past the recheck interval
+        self.auth._own._at = 0                        # past the recheck interval
         self.assertEqual(self.swapped_to(token="sk-ant-oat-main2"), "sk-ant-oat-spare")
+
+    def test_a_session_still_holding_the_login_from_before_a_renewal_is_recognised(self):
+        self.assertEqual(self.swapped_to(), "sk-ant-oat-spare")
+        old = self.live["accessToken"]
+        self.live["accessToken"] = "sk-ant-oat-main2"
+        self.auth._own._at = 0
+        self.assertEqual(self.swapped_to(token="sk-ant-oat-main2"), "sk-ant-oat-spare")
+        self.assertEqual(self.swapped_to(token=old), "sk-ant-oat-spare")     # the same sign-in, one renewal behind
+        self.auth._own._old[old] -= mag.OwnLogin.KEEP                        # long after the renewal
+        self.assertIsNone(self.swapped_to(token=old))
+
+    def test_a_login_that_cannot_be_read_for_a_moment_is_still_recognised(self):
+        self.assertEqual(self.swapped_to(), "sk-ant-oat-spare")
+        token = self.live.pop("accessToken")                                 # the keychain does not answer
+        self.auth._own._at = 0
+        self.assertIsNone(self.swapped_to(token="sk-ant-oat-something-else"))
+        self.assertEqual(self.swapped_to(token=token), "sk-ant-oat-spare")
 
 
 class Forwarding(RelayBase):

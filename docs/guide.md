@@ -393,8 +393,30 @@ time the application renews it (checked every 60 seconds by the background servi
 - `mag login PROVIDER NAME` for the same account gives the server a sign-in of its own;
   lending for it then stops. This is the choice when the account must stay available
   while the machine is off.
+- Codex has no long-lived token like `claude setup-token`, so a sign-in of the server's
+  own is how a Codex account stays available without any machine. The server renews it
+  two days before the access token expires (the token lasted 10 days when measured in
+  December 2026), whether or not conversations arrive. Renewing only when a conversation
+  needs it was rejected: the refresh token would sit unused for as long as Codex is not
+  used, and a sign-in that has expired in the meantime is only discovered when someone
+  needs it. A renewal that fails is logged on the server, at most once an hour.
 - `mag disconnect` withdraws what the machine lent. `mag connect … --no-lend` never
   lends; the machine's own account is then only used by that machine's fallback.
+
+When the server does not answer (unreachable, or a gateway error from the tunnel in front
+of it), the relay waits 1, 2 and 3 seconds and sends the conversation to the server again
+before it falls back to the machine's own sign-in. A server restart takes a few seconds;
+falling back at once sent those conversations to an account that may be at its limit,
+and the 429 that comes back is not retried by Claude Code. After the waits fail, the
+server is left alone for 30 seconds so that not every request pays them.
+
+A conversation is routed to the server only when it carries the machine's own sign-in;
+a credential the caller chose itself (such as `CLAUDE_CODE_OAUTH_TOKEN`) is sent straight
+to the provider. Conversations sent straight out while connected are counted in the log
+(`remote[claude]: …`, one line per reason per hour), because otherwise nothing shows why
+the machine's own account was charged. For the same reason, a sign-in from before its
+last renewal is still treated as the machine's own for 12 hours, and a keychain that does
+not answer for a moment does not make the relay forget the sign-in or the server key.
 
 Pointing Claude Code at the server with `ANTHROPIC_BASE_URL` and using the server key as
 its token works for conversations, but Claude Code then has no login for anything else
@@ -436,6 +458,24 @@ Claude Code needs two environment variables and no sign-in of its own:
 ANTHROPIC_BASE_URL=https://my-server.example/claude
 CLAUDE_CODE_OAUTH_TOKEN=mgu_…
 ```
+
+Codex needs no sign-in either. It is pointed at the server as a model provider of its
+own, with the key in an environment variable (tested with Codex 0.174.0):
+
+```toml
+# $CODEX_HOME/config.toml
+model_provider = "magazine"
+
+[model_providers.magazine]
+name = "magazine"
+base_url = "https://my-server.example/codex/backend-api/codex"
+env_key = "MAGAZINE_KEY"      # the environment variable that holds mgu_…
+wire_api = "responses"
+```
+
+A copied `auth.json` was rejected for CI: its refresh token is single-use, so the copy
+has to be written back after every renewal, and a job that fails to do so signs the
+copy out.
 
 The job then draws on every account on the server, chosen per request by the same
 rules as for a connected machine, so it keeps working for as long as one account has
