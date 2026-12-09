@@ -3044,8 +3044,13 @@ def isolated_login(prov: str) -> tuple[dict | None, dict | None, str | None]:
 def cmd_login(args) -> int:
     """使用中の認証に触れずに別アカウントでログインし、alias を付けて登録する。"""
     prov, alias = args.provider, args.alias.strip()
+    email = (getattr(args, "email", None) or "").strip() or None
+    if email and not getattr(args, "token", False):
+        print(T("✗ --email is only for registering a long-lived token (--token)",
+                "✗ --email は長期トークン（--token）で登録するときだけ使えます"), file=sys.stderr)
+        return 1
     if getattr(args, "token", False):
-        return login_long_token(prov, alias)
+        return login_long_token(prov, alias, email)
     rem = remote_conf()
     if rem:
         # 登録先はサーバー。ブラウザでのログインだけをこの PC で行い、結果をサーバーへ渡す。
@@ -3063,8 +3068,11 @@ def cmd_login(args) -> int:
     return login_register(prov, alias, cred, ident)
 
 
-def login_long_token(prov: str, alias: str) -> int:
-    """`claude setup-token` で発行した長期トークンを、登録済みのアカウントに付ける。"""
+def login_long_token(prov: str, alias: str, email: str | None = None) -> int:
+    """`claude setup-token` で発行した長期トークンを、登録済みのアカウントに付ける。
+
+    email を渡すと、まだ登録していないアカウントもこのトークンだけで登録する（ブラウザでのログインなし）。
+    """
     if prov != "claude":
         print(T("✗ long-lived tokens exist only for Claude", "✗ 長期トークンは Claude だけです"), file=sys.stderr)
         return 1
@@ -3081,32 +3089,85 @@ def login_long_token(prov: str, alias: str) -> int:
                 "✗ `claude setup-token` のトークン（sk-ant-oat01-…）ではないようです"), file=sys.stderr)
         return 1
     req = {"provider": prov, "alias": alias, "long_lived": True, "cred": long_token_oauth(token)}
+    if email:
+        req["email"] = email
     if remote_conf():
         return remote_cli(["_register"], stdin=json.dumps(req))
-    return long_token_register(alias, req["cred"])
+    return long_token_register(alias, req["cred"], email)
 
 
-def long_token_register(alias: str, oauth: dict) -> int:
-    """（サーバーまたは単独の PC で）長期トークンを確かめて、そのアカウントの認証として保管する。"""
-    acct, err = resolve_account(alias)
-    if not acct or provider_of(acct) != "claude":
-        print(f"✗ {err or T(f'{alias} is not a Claude account', f'{alias} は Claude のアカウントではありません')}"
-              + T(" — a long-lived token is attached to a registered Claude account (see `mag list`)",
-                  " — 長期トークンは登録済みの Claude アカウントに付けます（名前は `mag list` で確認）"), file=sys.stderr)
-        return 1
-    slug, name = acct["slug"], display(acct)
+def long_token_check(oauth: dict) -> tuple[dict | None, str | None]:
+    """長期トークンで 1 トークンの会話を送り、(残量, 失敗の説明) を返す。"""
     try:
         status, hdr = inference_probe(oauth["accessToken"])
     except (urllib.error.URLError, OSError) as e:
-        print(T(f"✗ could not reach Anthropic to check the token: {e}", f"✗ トークンを確かめるために Anthropic へ接続できません: {e}"),
-              file=sys.stderr)
-        return 1
+        return None, T(f"could not reach Anthropic to check the token: {e}", f"トークンを確かめるために Anthropic へ接続できません: {e}")
     if status == 401:
-        print(T("✗ Anthropic refused the token", "✗ Anthropic がトークンを受け付けませんでした"), file=sys.stderr)
-        return 1
+        return None, T("Anthropic refused the token", "Anthropic がトークンを受け付けませんでした")
     got = usage_from_headers(hdr)
     if not got:
-        print(T(f"✗ the token could not be checked (HTTP {status})", f"✗ トークンを確かめられませんでした（HTTP {status}）"), file=sys.stderr)
+        return None, T(f"the token could not be checked (HTTP {status})", f"トークンを確かめられませんでした（HTTP {status}）")
+    return got, None
+
+
+def long_token_register_new(alias: str, oauth: dict, email: str) -> int:
+    """まだ登録していないアカウントを、長期トークンだけで登録する。"""
+    if "@" not in email or any(c.isspace() for c in email):
+        print(T(f"✗ '{email}' does not look like an email address", f"✗ '{email}' はメールアドレスではないようです"), file=sys.stderr)
+        return 1
+    accs = accounts()
+    if err := label_conflict_error(alias, accs):
+        print(f"✗ {err}", file=sys.stderr)
+        return 1
+    got, err = long_token_check(oauth)
+    if err:
+        print(f"✗ {err}", file=sys.stderr)
+        return 1
+    # メールアドレスは確かめられない。せめて、登録済みのアカウントのトークンでないことは確かめる
+    usage = (read_json(ORCH_USAGE_PATH, {}) or {}) if server_enabled() else {}
+    for a in (a for a in accs if provider_of(a) == "claude"):
+        known = usage.get(a["slug"])
+        if not (isinstance(known, dict) and known.get("ok")):
+            known = probe(a["slug"])
+        if long_token_matches(got, known if known.get("ok") else None)[0]:
+            print(T(f"✗ this token seems to belong to {describe(a)} (same weekly reset and usage). "
+                    f"Check which account claude.ai in the browser is signed in as, and issue it again.",
+                    f"✗ このトークンは {describe(a)} のもののようです（週次の更新時刻と使用率が同じ）。"
+                    f"ブラウザの claude.ai がどのアカウントでログインしているか確かめて、発行し直してください。"),
+                  file=sys.stderr)
+            return 1
+    register_new("claude", slug_for("claude", email), alias, oauth, {"email": email}, accs)
+    log(f"login: {slug_for('claude', email)} を長期トークンで登録しました")
+    until = datetime.fromtimestamp(oauth["expiresAt"] / 1000).strftime("%Y-%m-%d")
+    print(T(f"  long-lived token, valid until about {until}; no browser sign-in needed until then",
+            f"  長期トークンです。{until} ごろまで有効で、それまでブラウザでのログインは不要です"))
+    if server_enabled():
+        print(T("  the server uses it in turn (soonest weekly reset first)",
+                "  サーバーが順番に使います（週次の更新が近いものから）"))
+    return 0
+
+
+def long_token_register(alias: str, oauth: dict, email: str | None = None) -> int:
+    """（サーバーまたは単独の PC で）長期トークンを確かめて、そのアカウントの認証として保管する。"""
+    if email:
+        # 長期トークンからはメールアドレスを読めないので、新しいアカウントは持ち主が名乗る
+        known = next((a for a in accounts() if a["slug"] == slug_for("claude", email)), None)
+        if not known:
+            return long_token_register_new(alias, oauth, email)
+        acct = known                     # 登録済みのアカウントなら、そちらに付ける（alias は変えない）
+    else:
+        acct, err = resolve_account(alias)
+        if not acct or provider_of(acct) != "claude":
+            print(f"✗ {err or T(f'{alias} is not a Claude account', f'{alias} は Claude のアカウントではありません')}"
+                  + T(" — a long-lived token is attached to a registered Claude account (see `mag list`);"
+                      " to register a new account with it, add --email",
+                      " — 長期トークンは登録済みの Claude アカウントに付けます（名前は `mag list` で確認）。"
+                      "新しいアカウントをこのトークンで登録するなら --email を付けてください"), file=sys.stderr)
+            return 1
+    slug, name = acct["slug"], display(acct)
+    got, err = long_token_check(oauth)
+    if err:
+        print(f"✗ {err}", file=sys.stderr)
         return 1
     old = stored_oauth(slug)
     known = None
@@ -8002,7 +8063,11 @@ def cmd_register_stdin() -> int:
                 or not LONG_TOKEN_RE.fullmatch(cred["accessToken"])):
             print("✗ malformed registration request", file=sys.stderr)
             return 2
-        return long_token_register(alias, long_token_oauth(cred["accessToken"]))
+        email = req.get("email")
+        if email is not None and not isinstance(email, str):
+            print("✗ malformed registration request", file=sys.stderr)
+            return 2
+        return long_token_register(alias, long_token_oauth(cred["accessToken"]), (email or "").strip() or None)
     if req.get("unlend"):
         return lend_withdraw(prov, ident if isinstance(ident, dict) else {})
     if req.get("lent"):
@@ -9038,6 +9103,9 @@ Registering (the alias is what you type from then on):
     a.add_argument("--token", action="store_true",
                    help=T("Claude only: attach a long-lived token from `claude setup-token` (read from the prompt or stdin) to a registered account; it lasts a year instead of about a month",
                           "Claude のみ: `claude setup-token` で発行した長期トークン（入力欄か標準入力から読む）を登録済みのアカウントに付ける。約 1 か月ではなく 1 年もつ"))
+    a.add_argument("--email", metavar="EMAIL",
+                   help=T("with --token: register a new account with the token alone (no browser sign-in); the token cannot tell its email, so give it here",
+                          "--token と一緒に: まだ登録していないアカウントを、トークンだけで登録する（ブラウザでのログインなし）。トークンからはメールアドレスを読めないので、ここで渡す"))
     a.set_defaults(func=cmd_login)
 
     a = sub.add_parser("update", help=T("re-store a registered account's credentials from the current sign-in",

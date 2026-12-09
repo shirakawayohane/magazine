@@ -310,6 +310,24 @@ mag login claude spare              # sign-ins from now on are stored on the ser
 each provider CLI is signed in with on that machine is [lent](#the-sign-in-a-machine-uses-itself)
 to the server instead of moved.
 
+A browser sign-in of Claude can be renewed only until an end date fixed when it was made
+(about a month). For accounts the server keeps, a long-lived token from `claude
+setup-token` (a year, no renewal) avoids signing in again every month:
+
+```sh
+claude setup-token                                   # with claude.ai in the browser signed in as that account
+pbpaste | mag login claude spare --token             # attach it to a registered account
+pbpaste | mag login claude spare --token --email spare@example.com   # or register a new account with it
+```
+
+The token cannot read the account's email (it only carries the conversation scope), so
+a new account gives it with `--email`. Neither the email nor the account can be proven
+from the token; before registering, mag sends a one-token conversation and refuses a
+token whose weekly reset and usage match an account already registered, the usual sign
+of a token issued while the browser was signed in as someone else. Registering a new
+account with a browser sign-in first and attaching the token afterwards was the only way
+before: it needed a browser sign-in whose result was thrown away a minute later.
+
 After `mag connect`, `claude`, `codex` and `agy` are started as usual. `mag status`,
 `limits`, `list`, `use`, `next`, `remove`, `rename` and `login` act on the server's
 accounts. `mag disconnect` returns the machine to its own sign-ins.

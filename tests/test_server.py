@@ -929,12 +929,76 @@ def long_headers(pct, reset):
 class LongLivedToken(ServerBase):
     """A token from `claude setup-token`: a year long, no refresh, usage read from conversation headers."""
 
-    def register(self, alias, token=LONG, headers=None, status=200):
+    def register(self, alias, token=LONG, headers=None, status=200, email=None):
         self.patch("inference_probe", lambda tok, timeout=30.0, **kw: (status, headers or {}))
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = mag.long_token_register(alias, mag.long_token_oauth(token))
+            rc = mag.long_token_register(alias, mag.long_token_oauth(token), email)
         return rc, out.getvalue(), err.getvalue()
+
+    def test_a_new_account_is_registered_from_the_token_and_the_email_alone(self):
+        reset = time.time() + 5 * DAY
+        write = {}
+        self.patch("store_oauth", lambda slug, o: write.update({slug: o}))
+        mag.write_json(mag.ORCH_USAGE_PATH, {s: usage(24, 3) for s in ("a", "b", "c")})
+        rc, out, err = self.register("imagegen", headers=long_headers(0, reset), email="new@example.com")
+        self.assertEqual(rc, 0, err)
+        slug = mag.slug_for("claude", "new@example.com")
+        entry = mag.find_account(slug)
+        self.assertEqual((entry["label"], entry["email"], entry["provider"]), ("imagegen", "new@example.com", "claude"))
+        self.assertTrue(write[slug]["longLived"])
+        self.assertIn("imagegen", out)
+
+    def test_a_new_account_is_refused_when_the_token_belongs_to_a_registered_one(self):
+        # The email cannot be checked; a token copied from another account must not be registered twice.
+        reset = time.time() + 3 * DAY
+        self.patch("store_oauth", lambda slug, o: self.fail("must not store"))
+        mag.write_json(mag.ORCH_USAGE_PATH, {"b": {**usage(24, 3), "seven_day": {"pct": 24, "resets_at": reset}}})
+        self.patch("probe", lambda slug: {"ok": False})
+        rc, _out, err = self.register("imagegen", headers=long_headers(25, reset), email="new@example.com")
+        self.assertEqual(rc, 1)
+        self.assertIn("b", err)
+        self.assertIsNone(mag.find_account(mag.slug_for("claude", "new@example.com")))
+
+    def test_a_new_account_needs_a_free_alias_and_a_working_token(self):
+        self.patch("store_oauth", lambda slug, o: self.fail("must not store"))
+        self.patch("probe", lambda slug: {"ok": False})
+        headers = long_headers(0, time.time() + DAY)
+        self.assertEqual(self.register("a", headers=headers, email="new@example.com")[0], 1)
+        self.assertEqual(self.register("new", status=401, email="new@example.com")[0], 1)
+        self.assertEqual(self.register("new", headers=headers, email="not-an-email")[0], 1)
+        rc, _out, err = self.register("nobody", headers=headers)
+        self.assertEqual(rc, 1)
+        self.assertIn("--email", err)
+
+    def test_the_email_reaches_the_server_and_is_only_accepted_with_a_token(self):
+        seen = []
+        self.patch("long_token_register", lambda alias, oauth, email=None: seen.append((alias, email)) or 0)
+        req = {"provider": "claude", "alias": "imagegen", "long_lived": True,
+               "cred": {"accessToken": LONG}, "email": "new@example.com"}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(req))):
+            self.assertEqual(mag.cmd_register_stdin(), 0)
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({**req, "email": 5}))), \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mag.cmd_register_stdin(), 2)
+        self.assertEqual(seen, [("imagegen", "new@example.com")])
+        args = mag.argparse.Namespace(provider="claude", alias="x", token=False, email="new@example.com")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(mag.cmd_login(args), 1)
+        self.assertIn("--token", err.getvalue())
+
+    def test_an_email_that_is_already_registered_gets_the_token_attached_instead(self):
+        reset = time.time() + 3 * DAY
+        write = {}
+        self.patch("store_oauth", lambda slug, o: write.update({slug: o}))
+        self.add_account(mag.slug_for("claude", "old@example.com"), email="old@example.com", label="old")
+        slug = mag.slug_for("claude", "old@example.com")
+        mag.write_json(mag.ORCH_USAGE_PATH, {slug: {**usage(24, 3), "seven_day": {"pct": 24, "resets_at": reset}}})
+        rc, _out, err = self.register("whatever", headers=long_headers(25, reset), email="old@example.com")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(write[slug]["longLived"])
+        self.assertEqual(mag.find_account(slug)["label"], "old")
+        self.assertIsNone(mag.find_account("whatever"))
 
     def test_the_token_replaces_the_accounts_sign_in_and_ends_lending(self):
         reset = time.time() + 3 * DAY
