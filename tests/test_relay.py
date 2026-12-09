@@ -390,6 +390,33 @@ class PeerDetection(Base):
         for cmd in no:
             self.assertFalse(mag.is_claude_command(cmd), cmd)
 
+    def peer_logs(self):
+        logs = []
+        self.patch("log", lambda msg, *a, **k: logs.append(msg))
+        self.patch("_PEER_NOTED", {})
+        return logs
+
+    def test_a_peer_that_cannot_be_looked_up_is_treated_as_claude(self):
+        # lsof が時間切れ（PC が混んでいる）でも、会話を黙ってこの PC のログインへ流さない
+        logs, waited = self.peer_logs(), []
+        self.patch("_peer_pid", lambda port, timeout=5.0: waited.append(timeout))
+        self.assertTrue(mag.relay_peer_is_claude(50000))
+        self.assertEqual(waited, list(mag.RELAY_PEER_TIMEOUTS))
+        self.assertTrue(any("確かめられなかった" in m for m in logs), logs)
+
+    def test_a_slow_first_lookup_is_retried(self):
+        tries = iter([None, 4242])
+        self.patch("_peer_pid", lambda port, timeout=5.0: next(tries))
+        self.patch("_pid_command", lambda pid, timeout=5.0: "/Users/x/.local/bin/claude --resume abc")
+        self.assertEqual(mag.relay_peer_kind(50000)[0], "claude")
+
+    def test_another_program_is_passed_through_and_noted(self):
+        logs = self.peer_logs()
+        self.patch("_peer_pid", lambda port, timeout=5.0: 4242)
+        self.patch("_pid_command", lambda pid, timeout=5.0: "/usr/bin/python3 call_api.py")
+        self.assertFalse(mag.relay_peer_is_claude(50000))
+        self.assertTrue(any("python3" in m for m in logs), logs)
+
 
 class Switching(RelayBase):
     def test_hotswap_does_not_report_success_when_activation_fails(self):

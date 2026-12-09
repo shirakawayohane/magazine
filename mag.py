@@ -4877,7 +4877,7 @@ def relay_make_certs() -> None:
 
 
 # ── 接続元が Claude Code 本体か ──
-def _peer_pid(client_port: int) -> int | None:
+def _peer_pid(client_port: int, timeout: float = 5.0) -> int | None:
     """127.0.0.1:client_port から中継へ繋いできたプロセスの PID。"""
     me = os.getpid()
     if sys.platform.startswith("linux"):
@@ -4912,7 +4912,7 @@ def _peer_pid(client_port: int) -> int | None:
         return None
     try:
         out = subprocess.run(["lsof", "-nP", f"-iTCP@127.0.0.1:{client_port}", "-sTCP:ESTABLISHED", "-Fp"],
-                             capture_output=True, text=True, timeout=5).stdout
+                             capture_output=True, text=True, timeout=timeout).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     for line in out.splitlines():
@@ -4921,7 +4921,7 @@ def _peer_pid(client_port: int) -> int | None:
     return None
 
 
-def _pid_command(pid: int) -> str:
+def _pid_command(pid: int, timeout: float = 5.0) -> str:
     if sys.platform.startswith("linux"):
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
@@ -4930,7 +4930,7 @@ def _pid_command(pid: int) -> str:
             return ""
     try:
         return subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
-                              capture_output=True, text=True, timeout=5).stdout.strip()
+                              capture_output=True, text=True, timeout=timeout).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
@@ -4944,9 +4944,54 @@ def is_claude_command(cmd: str) -> bool:
             or "@anthropic-ai/claude-code" in cmd or "/claude-code/cli.js" in cmd)
 
 
+# 接続元を調べる lsof / ps の待ち時間。1 回目で答えが出なければ、長く待ってもう 1 回。
+RELAY_PEER_TIMEOUTS = (5.0, 15.0)
+_PEER_NOTED: dict = {}
+
+
+def relay_peer_kind(client_port: int) -> tuple[str, str]:
+    """接続元が "claude"（Claude Code 本体）、"other"（ほかのプログラム）、"unknown"（調べられない）か。
+
+    lsof / ps は、PC が混んでいると時間切れになる。答えが出ないのは「Claude Code ではない」とは
+    違うので、分けて返す。
+    """
+    for timeout in RELAY_PEER_TIMEOUTS:
+        pid = _peer_pid(client_port, timeout)
+        cmd = _pid_command(pid, timeout) if pid else ""
+        if cmd:
+            return ("claude" if is_claude_command(cmd) else "other"), cmd
+    return "unknown", ""
+
+
+def _peer_note(why: str, text: str) -> None:
+    """そのまま通した・決め打ちした接続を、理由ごとに 1 時間に 1 回、件数を添えて残す。"""
+    count, at = _PEER_NOTED.get(why, (0, 0.0))
+    count += 1
+    if now() - at > 3600:
+        log(f"relay: {text}（前回の記録から {count} 件）")
+        count, at = 0, now()
+    _PEER_NOTED[why] = (count, at)
+
+
 def relay_peer_is_claude(client_port: int) -> bool:
-    pid = _peer_pid(client_port)
-    return bool(pid) and is_claude_command(_pid_command(pid))
+    """この接続の会話を中継で開いてよいか（Claude Code 本体からか）。
+
+    調べられなかった接続は Claude Code として扱う。ここへ繋いでくるのは、中継を HTTPS_PROXY に
+    入れた Claude Code がほとんどで、そのまま通すと会話が黙ってこの PC のログインの枠で送られる
+    （そのログインが上限なら 429 で止まる）。2026-12-09 に、PC が混んでいる時間に複数の会話が
+    この PC のログインの 429 でまとめて止まり、中継にもサーバーにも記録が無かった。記録を残さずに
+    素通しする経路はここだけだった。ほかのプログラムを開いてしまった場合は、証明書のエラーで
+    失敗するので気づける。
+    """
+    kind, cmd = relay_peer_kind(client_port)
+    if kind == "unknown":
+        _peer_note("unknown", "接続元を確かめられなかった（lsof / ps が時間切れ）ので、Claude Code として扱いました")
+        return True
+    if kind == "other":
+        exe = os.path.basename(cmd.split()[0])
+        _peer_note(f"other:{exe}", f"Claude Code 以外（{exe}）からの接続は、開かずにそのまま通しました")
+        return False
+    return True
 
 
 # ── 差し替えの判断 ──
