@@ -369,6 +369,21 @@ account can be spent even when the server considered every account used up.
   to the automatic order.
 - Usage is read from the usage endpoint every `server_usage_interval` seconds (300), and
   from the rate-limit headers of every response in between.
+- **A recorded limit is not trusted for long.** A limit can end upstream before the time
+  the server recorded: a plan upgrade resets the windows, and the server only learns of
+  it by measuring. An account set aside by a limit is measured again every round (300
+  seconds), including long-lived-token accounts that are otherwise measured every 30
+  minutes. When no account is usable for a request, the accounts whose readings are
+  older than a minute are measured on the spot (each at most every two minutes) before
+  the server answers 503. When a reading shows the window has room, the cooldown or set-aside
+  is removed before its recorded end. A limit recorded less than five minutes earlier is
+  kept regardless: the usage endpoint can lag behind the 429 that set it. `mag use NAME`
+  on an account recorded as spent measures it at once.
+
+  This was added after an account upgraded right after a 429 (2026-12-09) stayed set
+  aside until its old reset time for over an hour while every other account was spent:
+  requests went to the clients' own logins, which were spent too, and Claude Code showed
+  their limit.
 - Codex conversations hold one WebSocket per conversation. The account is chosen when
   the connection opens; when the order changes, connections that have been quiet for
   3 seconds are closed so the next turn reconnects on the new account.

@@ -416,6 +416,115 @@ class Proxy(ServerBase):
         self.assertEqual(mag.known_limits("cx")["windows"][0]["pct"], 42.0)
 
 
+class StaleRecords(ServerBase):
+    """A limit the server remembers may have ended upstream (a plan upgrade, an early reset).
+
+    2026-12-09: an account upgraded after a 429 stayed out until the old reset time while
+    every other account was spent, so conversations fell back to the client's own login.
+    """
+
+    def stale(self, pct, days, **kw):
+        return {**usage(pct, days, **kw), "ts": time.time() - 600}
+
+    def counted_probe(self):
+        calls = []
+        self.patch("probe", lambda slug: (calls.append(slug),
+                                          dict(self.readings.get(slug) or {"ok": False, "info_unavailable": True}))[1])
+        return calls
+
+    def test_a_request_with_nowhere_to_go_re_measures_accounts_recorded_as_spent(self):
+        orch = self.orchestrator(a=self.stale(100, 1), b=self.stale(100, 2), c=self.stale(100, 3))
+        self.readings["b"] = usage(0, 2)                 # what Anthropic says now
+        self.serve(orch)
+        res, _ = self.post()
+        self.assertEqual(res.status, 200)
+        self.assertEqual(res.getheader("X-Magazine-Account"), "b")
+
+    def test_an_account_kept_out_by_an_old_429_comes_back_on_the_spot(self):
+        orch = self.orchestrator(a=self.stale(100, 1), b=self.stale(40, 2), c=self.stale(100, 3))
+        mag.set_cooldown("b", "five_hour", time.time() + 3 * 3600)
+        with mag.edit_state() as st:
+            st["cooldowns"]["b"]["set_at"] -= 2 * 3600
+        self.readings["b"] = {**usage(0, 2), "five_hour": {"pct": 0.0, "resets_at": time.time() + 5 * 3600}}
+        self.serve(orch)
+        res, _ = self.post()
+        self.assertEqual(res.getheader("X-Magazine-Account"), "b")
+        self.assertNotIn("b", mag.state().get("cooldowns") or {})
+
+    def test_the_records_are_not_re_measured_for_every_request_while_the_limit_lasts(self):
+        orch = self.orchestrator(a=self.stale(100, 1), b=self.stale(100, 2), c=self.stale(100, 3))
+        for slug in ("a", "b", "c"):
+            self.readings[slug] = self.stale(100, 1)       # still spent
+        calls = self.counted_probe()
+        self.serve(orch)
+        self.assertEqual(self.post()[0].status, 503)
+        self.assertEqual(sorted(calls), ["a", "b", "c"])
+        self.assertEqual(self.post()[0].status, 503)
+        self.assertEqual(sorted(calls), ["a", "b", "c"])
+
+    def test_a_fresh_record_is_trusted_without_measuring_again(self):
+        orch = self.orchestrator(a=usage(100, 1), b=usage(100, 2), c=usage(100, 3))
+        calls = self.counted_probe()
+        self.serve(orch)
+        self.assertEqual(self.post()[0].status, 503)
+        self.assertEqual(calls, [])
+
+    def test_a_cooldown_and_a_model_hold_are_lifted_when_the_fresh_reading_has_room(self):
+        orch = self.orchestrator(a=usage(40, 1), b=usage(40, 2, fable=100))
+        mag.set_cooldown("a", "five_hour", time.time() + 3 * 3600)
+        orch.hold("b", "Fable", 3 * DAY, "429")
+        self.readings["a"] = {**usage(40, 1), "five_hour": {"pct": 0.0, "resets_at": time.time() + 5 * 3600}}
+        self.readings["b"] = usage(40, 2, fable=0)
+        orch.refresh("a")
+        orch.refresh("b")
+        self.assertIn("a", mag.state()["cooldowns"])          # just recorded: the reading may lag behind the 429
+        self.assertIn(("b", "Fable"), orch._hold)
+        with mag.edit_state() as st:
+            st["cooldowns"]["a"]["set_at"] -= mag.ORCH_RELEASE_AFTER
+        orch._held_at[("b", "Fable")] -= mag.ORCH_RELEASE_AFTER
+        orch.refresh("a")
+        orch.refresh("b")
+        self.assertNotIn("a", mag.state().get("cooldowns") or {})
+        self.assertNotIn(("b", "Fable"), orch._hold)
+        self.assertIn("b", orch.candidates("claude", "claude-fable-5-2"))
+
+    def test_a_limit_that_the_fresh_reading_confirms_stays(self):
+        orch = self.orchestrator(a=usage(40, 1))
+        mag.set_cooldown("a", "five_hour", time.time() + 3 * 3600)
+        orch.hold("a", "Fable", 3 * DAY, "429")
+        with mag.edit_state() as st:
+            st["cooldowns"]["a"]["set_at"] -= mag.ORCH_RELEASE_AFTER
+        orch._held_at[("a", "Fable")] -= mag.ORCH_RELEASE_AFTER
+        self.readings["a"] = {**usage(40, 1, fable=100), "five_hour": {"pct": 100.0, "resets_at": time.time() + 3 * 3600}}
+        orch.refresh("a")
+        self.assertIn("a", mag.state()["cooldowns"])
+        self.assertIn(("a", "Fable"), orch._hold)
+
+    def test_an_account_chosen_with_mag_use_is_measured_at_once_when_recorded_as_spent(self):
+        self.patch("stored_oauth", lambda slug: mag.long_token_oauth(LONG))
+        calls = self.counted_probe()
+        orch = self.orchestrator(a=usage(100, 1), b=usage(30, 2), c=usage(30, 3))
+        self.readings["a"] = usage(0, 1)
+        orch._asked = {s: time.time() for s in ("a", "b", "c")}
+        orch.tick(3600)
+        self.assertEqual(calls, [])
+        mag.set_current("claude", "a", manual=True)
+        orch.invalidate()
+        orch._asked["a"] = time.time() - 2 * mag.ORCH_RELOOK_EVERY
+        orch.tick(3600)
+        self.assertEqual(calls, ["a"])
+        self.assertEqual(orch.pick("claude")["slug"], "a")
+
+    def test_a_long_lived_account_left_out_is_measured_every_round_not_every_half_hour(self):
+        self.patch("stored_oauth", lambda slug: mag.long_token_oauth(LONG))
+        calls = self.counted_probe()
+        orch = self.orchestrator(a=usage(100, 1), b=usage(30, 2))
+        self.readings.update(a=usage(100, 1), b=usage(30, 2))
+        orch.refresh("a")
+        orch.refresh("b")
+        self.assertEqual(calls, ["a"])
+
+
 class ClientRelay(ServerBase):
     """A connected machine: conversations go to the server, everything else straight to the provider."""
 

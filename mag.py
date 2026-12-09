@@ -6387,6 +6387,12 @@ ORCH_POOL_RELEARN = 3600.0      # 同じモデルのまま User-Agent だけが�
 ORCH_VIEW_TTL = 1.0
 ORCH_HOLD_AUTH = 600.0         # 401/403 を返したアカウントを外しておく秒数
 ORCH_HOLD_UNKNOWN = 300.0      # 429 で復帰時刻が分からないとき
+# 外したアカウントの記録は、Anthropic 側で変わっても（プランの変更、枠の前倒しの戻り）サーバーは知らない。
+# 外しているアカウントは周回ごと（約 5 分）に測り直し、送れる先が無いときはその場で測り直す。
+ORCH_RELOOK_AGE = 60.0         # 送れる先が無いとき、これより古い記録は測り直す
+ORCH_RELOOK_EVERY = 120.0      # 同じアカウントをその場で測り直す間隔（上限が続く間、会話ごとに測らない）
+ORCH_RELOOK_WAIT = 20.0        # その場で測り直すのを待つ秒数
+ORCH_RELEASE_AFTER = 300.0     # 上限を記録してからこの間は、測り直しで戻さない（使用量 API の反映の遅れ）
 ORCH_RL_PREFIX = "anthropic-ratelimit-unified-"
 REMOTE_DOWN_HOLD = 30.0        # 待っても届かなかった直後、試さずに直接送る秒数
 REMOTE_RETRY_WAITS = (1.0, 2.0, 3.0)   # サーバーが一時的に応答しないとき、直接送る前に待って送り直す間隔
@@ -6698,6 +6704,7 @@ class Orchestrator:
         self._usage = dict(saved) if isinstance(saved, dict) else {}   # slug -> 残量
         self._hold = {}            # (slug, 枠の名前) -> この時刻まで使わない
         self._hold_why = {}
+        self._held_at = {}         # (slug, 枠の名前) -> 外した時刻
         self._paying = {}          # (provider, 枠の名前) -> 最後に選んだ slug
         self._used = {}            # slug -> 最後に選んだ時刻
         self._recorded = {}        # slug -> state へ残量を書いた時刻
@@ -6875,6 +6882,7 @@ class Orchestrator:
         with self._lock:
             self._hold[(slug, pool)] = now() + max(30.0, seconds)
             self._hold_why[(slug, pool)] = why
+            self._held_at[(slug, pool)] = now()
         log(f"server: {slug}{'/' + pool if pool else ''} を {max(30.0, seconds):.0f} 秒外します ({why})")
 
     # ── 上流の応答から分かること ──
@@ -7064,7 +7072,8 @@ class Orchestrator:
             with self._lock:
                 forced = slug in self._force
                 self._force.discard(slug)
-            if not forced and u.get("ok") and now() - max(u.get("ts") or 0, u.get("seen") or 0) < LONG_PROBE_EVERY:
+            if (not forced and u.get("ok") and now() - max(u.get("ts") or 0, u.get("seen") or 0) < LONG_PROBE_EVERY
+                    and not self.blocked(slug)):
                 return
         try:
             p = probe(slug)
@@ -7085,6 +7094,78 @@ class Orchestrator:
                                      "ts": now()}
             elif p.get("dead"):
                 self._usage[slug] = {**old, "dead": True, "error": p.get("error"), "ts": now()}
+        if p.get("ok"):
+            self.release(slug)
+
+    def blocked(self, slug: str) -> bool:
+        """このアカウントを、上限の記録（cooldown・429 での除外・使い切った枠）で外しているか。"""
+        if cooldown_left(slug) > 0:
+            return True
+        with self._lock:
+            if any(key[0] == slug and why == "429" and self._hold.get(key, 0.0) > now()
+                   for key, why in self._hold_why.items()):
+                return True
+            u = self._usage.get(slug) or {}
+        return any(_spent(w, 99.0) for w in [u.get("five_hour"), u.get("seven_day"), *(u.get("scoped") or [])])
+
+    def release(self, slug: str) -> None:
+        """測り直した枠が空いていれば、上限で外していたのを戻す（戻り時刻の前でも）。"""
+        with self._lock:
+            u = dict(self._usage.get(slug) or {})
+
+        def free(wins):
+            wins = [w for w in wins if isinstance(w, dict) and isinstance(w.get("pct"), (int, float))]
+            return bool(wins) and not any(_spent(w, 99.0) for w in wins)
+        back = []
+        cd = (state().get("cooldowns") or {}).get(slug)
+        if cd and cooldown_left(slug) > 0 and now() - float(cd.get("set_at") or 0) >= ORCH_RELEASE_AFTER:
+            kind = cd.get("kind")
+            if free([u.get(kind)] if kind in ("five_hour", "seven_day") else [u.get("five_hour"), u.get("seven_day")]):
+                with edit_state() as s:
+                    (s.get("cooldowns") or {}).pop(slug, None)
+                back.append(WINDOW_LABEL.get(kind, kind or "?"))
+        with self._lock:
+            for (s_, pool), why in list(self._hold_why.items()):
+                if (s_ != slug or why != "429" or self._hold.get((s_, pool), 0.0) <= now()
+                        or now() - self._held_at.get((s_, pool), 0.0) < ORCH_RELEASE_AFTER):
+                    continue
+                wins = ([sc for sc in u.get("scoped") or [] if sc.get("model") == pool] if pool
+                        else [u.get("five_hour"), u.get("seven_day")])
+                if free(wins):
+                    self._hold.pop((s_, pool), None)
+                    self._hold_why.pop((s_, pool), None)
+                    back.append(pool or "429")
+        if back:
+            self.invalidate()
+            log(f"server: {slug} の枠が空いていたので、上限の記録を消して戻しました（{', '.join(back)}）")
+
+    def relook(self, prov: str, model: str | None, exclude=()) -> bool:
+        """送れるアカウントが無い。古い記録で外しているアカウントを、その場で測り直す。戻ったものがあれば True。"""
+        if prov != "claude":
+            return False
+        todo = []
+        with self._lock:
+            for a in self.view()["accounts"]:
+                slug = a["slug"]
+                if provider_of(a) != "claude" or slug in exclude or now() - self._asked.get(slug, 0.0) < ORCH_RELOOK_EVERY:
+                    continue
+                u = self._usage.get(slug) or {}
+                if now() - max(u.get("ts") or 0, u.get("seen") or 0) < ORCH_RELOOK_AGE:
+                    continue               # いま読んだばかりの記録は信じる
+                self._asked[slug] = now()
+                self._force.add(slug)
+                todo.append(slug)
+        if not todo:
+            return False
+        threads = [threading.Thread(target=self.refresh, args=(slug,), daemon=True) for slug in todo]
+        for t in threads:
+            t.start()
+        deadline = now() + ORCH_RELOOK_WAIT
+        for t in threads:
+            t.join(max(0.0, deadline - now()))
+        self.save()
+        self.invalidate()
+        return bool(self.candidates(prov, model, exclude))
 
     def renew_codex(self) -> None:
         """自前の Codex のログインを、会話が来なくても期限の前に更新する。借り物は貸した PC が更新する。"""
@@ -7146,6 +7227,12 @@ class Orchestrator:
                                                           *(u.get("scoped") or [])])):
                     todo.add(slug)
         known = {a["slug"] for a in self.view()["accounts"] if provider_of(a) == "claude"}
+        # `mag use` で選んだのに上限の記録で外しているアカウント。選んだ人は空いていると知っているのかもしれない
+        pin = (self.view()["state"].get("manual_selection") or {}).get("claude")
+        if pin in known and now() - self._asked.get(pin, 0.0) > ORCH_RELOOK_EVERY and self.blocked(pin):
+            with self._lock:
+                self._force.add(pin)
+            todo.add(pin)
         # 登録したばかりで残量をまだ知らないアカウント
         todo |= {s for s in known if s not in self._usage and now() - self._asked.get(s, 0.0) > 60}
         for slug in todo & known:
@@ -7358,6 +7445,8 @@ class MagServer(RelayServer):
         tried, refused = [], []
         while True:
             pick = self.orch.pick(prov, model, exclude=tried)
+            if not pick and self.orch.relook(prov, model, exclude=tried):
+                pick = self.orch.pick(prov, model, exclude=tried)
             if not pick:
                 http_reply(client, 503, {"error": "no usable account",
                                          "tried": [self.orch.label(s) for s in tried]},
