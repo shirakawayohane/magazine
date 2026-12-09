@@ -437,10 +437,12 @@ time the application renews it (checked every 60 seconds by the background servi
   lends; the machine's own account is then only used by that machine's fallback.
 
 When the server does not answer (unreachable, or a gateway error from the tunnel in front
-of it), the relay waits 1, 2 and 3 seconds and sends the conversation to the server again
-before it falls back to the machine's own sign-in. A server restart takes a few seconds;
-falling back at once sent those conversations to an account that may be at its limit,
-and the 429 that comes back is not retried by Claude Code. After the waits fail, the
+of it), the relay waits 1, 2, 3, 4 and 5 seconds and sends the conversation to the server
+again before it falls back to the machine's own sign-in. A server restart takes about three
+seconds, and the tunnel in front keeps answering 502 for a few more; falling back at once
+sent those conversations to an account that may be at its limit, and the 429 that comes
+back is not retried by Claude Code. Waits adding up to 6 seconds still let a conversation
+through to the fallback during a restart (2026-12-09). After the waits fail, the
 server is left alone for 30 seconds so that not every request pays them.
 
 A conversation is routed to the server only when it carries the machine's own sign-in;
