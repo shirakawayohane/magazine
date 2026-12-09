@@ -6614,7 +6614,7 @@ def http_reply(sock, status: int, payload: dict, extra: tuple = (), close: bool 
     """magazine server 自身の返事（上流の応答ではないもの）。"""
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
-              503: "Service Unavailable"}.get(status, "Error")
+              429: "Too Many Requests", 503: "Service Unavailable"}.get(status, "Error")
     head = [f"HTTP/1.1 {status} {reason}", "Content-Type: application/json; charset=utf-8",
             f"Content-Length: {len(body)}", f"X-Magazine-Server: {VERSION}", *extra]
     if close:
@@ -6856,6 +6856,62 @@ class Orchestrator:
                 # 手動で選んだもの → 更新が近いもの → まだ枠が始まっていないもの（待っても減らない）
                 rows.append((0 if slug == pin else 1, reset if reset else float("inf"), i, slug))
         return [r[-1] for r in sorted(rows)]
+
+    def next_free(self, prov: str, model: str | None = None) -> tuple[str, float | None] | None:
+        """使えるアカウントが無いとき、上限で外しているアカウントのうち、いちばん早く戻るもの。
+
+        (slug, 戻る時刻)。時刻が分からなければ None を入れる。上限で外しているアカウントが
+        1 つも無い（再ログイン待ちだけ、登録が無い）ときは None。
+        """
+        v = self.view()
+        st, cfg = v["state"], v["config"]
+        pool = self.pool_of(prov, model)
+        pin = (st.get("manual_selection") or {}).get(prov)
+        best = None
+        for a in v["accounts"]:
+            if provider_of(a) != prov:
+                continue
+            slug = a["slug"]
+            u = self.usage_of(slug, st)
+            if u.get("dead"):
+                continue
+            ends = []
+            cd = ((st.get("cooldowns") or {}).get(slug) or {}).get("until")
+            if _future(cd):
+                ends.append(float(cd))
+            with self._lock:
+                for key in ((slug, ""), (slug, pool)):
+                    if self._hold.get(key, 0.0) > now():
+                        if self._hold_why.get(key) != "429":
+                            ends = None        # 認証の問題で外している。上限ではない
+                            break
+                        ends.append(self._hold[key])
+            if ends is None:
+                continue
+            th = 100.0 if slug == pin else float(cfg["seven_day_threshold"] if prov == "claude" and
+                                                  (u.get("metered") or {}).get("enabled") is False
+                                                  else cfg["hotswap_threshold"])
+            if prov == "claude":
+                wins = [u.get("five_hour"), u.get("seven_day")]
+                wins += [x for x in u.get("scoped") or [] if pool and x.get("model") == pool]
+            else:
+                wins = [w for w in u.get("windows") or [] if isinstance(w, dict)]
+                if prov == "antigravity" and model:
+                    wins = agy_relevant_windows(wins, model)
+            unknown = False
+            for w in wins:
+                if _spent(w, th):
+                    at = _future((w or {}).get("resets_at"))
+                    if at:
+                        ends.append(at)
+                    else:
+                        unknown = True
+            if not ends and not unknown:
+                continue
+            at = None if unknown else max(ends)
+            if best is None or (at is not None and (best[1] is None or at < best[1])):
+                best = (slug, at)
+        return best
 
     def credential(self, prov: str, slug: str) -> dict | None:
         try:
@@ -7360,6 +7416,7 @@ class MagServer(RelayServer):
         self._key = (0.0, None)
         self._use_keys = (0.0, {})     # 会話専用の鍵（鍵 → 名前）
         self._use_seen = {}            # 名前 → 最後にログへ書いた時刻
+        self._limited_noted = {}       # (provider, 枠の名前) → 「すべて上限」をログへ書いた時刻
 
     def server_ctx(self):
         return None                # TLS は使わない（ssh のトンネルか、信頼できる網の中で使う）
@@ -7464,6 +7521,41 @@ class MagServer(RelayServer):
             ups.close()
             _relay_close(client)
 
+    def all_limited(self, client, prov: str, model: str | None, close: bool = False) -> bool:
+        """どのアカウントも上限のとき、そう伝える 429 を返す。返したら True。
+
+        以前はクライアント側の中継へ「送れる先が無い」と返し、中継はその PC のログインで
+        送り直していた。そのログインも上限のことが多く、会話はそのログインの 429
+        （戻る時刻もそのログインのもの）で止まり、サーバーの枠が尽きたのか分からなかった。
+        上限ではない理由（再ログイン待ち・登録が無い）のときは、これまでどおり送り直させる。
+        """
+        got = self.orch.next_free(prov, model)
+        if got is None:
+            return False
+        slug, at = got
+        pool = self.orch.pool_of(prov, model)
+        scope = f"{prov}/{pool}" if pool else prov
+        who = self.orch.label(slug)
+        msg = (T(f"magazine: every {scope} account is at its limit. The first one back is {who} at {fmt_when(at)}.",
+                 f"magazine: {scope} のアカウントはすべて上限です。いちばん早く戻るのは {who} で、{fmt_when(at)} です。")
+               if at else
+               T(f"magazine: every {scope} account is at its limit (no reset time known yet).",
+                 f"magazine: {scope} のアカウントはすべて上限です（戻る時刻はまだ分かりません）。"))
+        if prov == "claude":
+            payload = {"type": "error", "error": {"type": "rate_limit_error", "message": msg}}
+        else:
+            payload = {"error": {"type": "usage_limit_reached", "message": msg}}
+            if at:
+                payload["error"].update({"resets_at": int(at), "resets_in_seconds": max(0, int(at - now()))})
+        # X-Magazine-Account があれば、古い版の中継もこの応答をそのまま渡す（自分のログインで送り直さない）
+        http_reply(client, 429, payload, close=close,
+                   extra=("X-Magazine-Account: -", "X-Magazine-Limited: 1", "x-should-retry: false"))
+        key = (prov, pool)
+        if now() - self._limited_noted.get(key, 0.0) > 600:
+            self._limited_noted[key] = now()
+            log(f"server: {scope} のアカウントがすべて上限のため、429 を返しました（次は {slug}、{fmt_when(at)}）")
+        return True
+
     def _swap(self, prov: str, pick: dict, body_len: int | None) -> dict:
         host = RELAY_HOST if prov == "claude" else CODEX_UPSTREAM
         swap = {"host": f"Host: {host}", "authorization": f"Authorization: Bearer {pick['token']}"}
@@ -7495,9 +7587,11 @@ class MagServer(RelayServer):
             if not pick and self.orch.relook(prov, model, exclude=tried):
                 pick = self.orch.pick(prov, model, exclude=tried)
             if not pick:
-                http_reply(client, 503, {"error": "no usable account",
-                                         "tried": [self.orch.label(s) for s in tried]},
-                           extra=("X-Magazine-Fallback: no-account",))
+                # 断った（403）アカウントがあれば、上限ではなくこのリクエストの問題かもしれない
+                if refused or not self.all_limited(client, prov, model):
+                    http_reply(client, 503, {"error": "no usable account",
+                                             "tried": [self.orch.label(s) for s in tried]},
+                               extra=("X-Magazine-Fallback: no-account",))
                 return
             tried.append(pick["slug"])
             pick["ua"] = next((ln.split(":", 1)[1].strip() for ln in lines[1:]
@@ -7546,8 +7640,9 @@ class MagServer(RelayServer):
             while True:
                 pick = self.orch.pick("codex", None, exclude=tried)
                 if not pick:
-                    http_reply(client, 503, {"error": "no usable account"},
-                               extra=("X-Magazine-Fallback: no-account",), close=True)
+                    if not self.all_limited(client, "codex", None, close=True):
+                        http_reply(client, 503, {"error": "no usable account"},
+                                   extra=("X-Magazine-Fallback: no-account",), close=True)
                     return
                 tried.append(pick["slug"])
                 try:
@@ -7951,7 +8046,8 @@ def remote_send(client, ups: Upstreams, link: RemoteLink, prov: str, method: str
             continue
         link.fallback(why or f"HTTP {status}", hold=60.0 if why == "unauthorized" else REMOTE_DOWN_HOLD if down else 0.0)
         return False
-    remote_note_paying(prov, urllib.parse.unquote(label), urllib.parse.unquote(rhdr.get("x-magazine-pool") or ""))
+    if not rhdr.get("x-magazine-limited"):   # すべて上限の知らせは、払ったアカウントではない
+        remote_note_paying(prov, urllib.parse.unquote(label), urllib.parse.unquote(rhdr.get("x-magazine-pool") or ""))
     client.sendall(http_strip_headers(rhead, "x-magazine-"))
     reuse, framed, rbuf = http_relay_body(sock, client, rbuf, method, status, rhdr)
     if not reuse or not framed or rbuf:
@@ -7973,6 +8069,11 @@ def remote_upgrade(client, buf: bytes, prov: str, link: RemoteLink | None, first
                                              {"host": f"Host: {link.hostport}",
                                               "authorization": f"Authorization: Bearer {link.key}"}))
                 rhead, status, rhdr, rbuf = http_read_response(up)
+                if rhdr.get("x-magazine-limited"):
+                    # サーバーのアカウントがすべて上限。この PC のログインで張り直さずに、そう伝える
+                    client.sendall(http_strip_headers(rhead, "x-magazine-"))
+                    http_relay_body(up, client, rbuf, first.split(" ", 1)[0], status, rhdr)
+                    return
                 if status == 101 and rhdr.get("x-magazine-account"):
                     remote_note_paying(prov, urllib.parse.unquote(rhdr["x-magazine-account"]), "")
                     client.sendall(http_strip_headers(rhead, "x-magazine-") + rbuf)

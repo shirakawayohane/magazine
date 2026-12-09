@@ -333,8 +333,30 @@ class Proxy(ServerBase):
         res, _ = self.post(model="claude-fable-5-2")
         self.assertEqual(self.upstream.tokens()[-1], "sk-ant-oat-b")      # a is not asked for Fable again
 
-    def test_when_no_account_is_left_the_client_is_told_to_use_its_own_login(self):
-        self.serve(self.orchestrator(a=usage(100, 1), b=usage(100, 2), c=usage(100, 3)))
+    def test_when_every_account_is_at_its_limit_the_soonest_return_is_named(self):
+        self.serve(self.orchestrator(a=usage(100, 3), b=usage(100, 1), c=usage(100, 2)))
+        res, body = self.post()
+        self.assertEqual(res.status, 429)
+        self.assertIsNone(res.getheader("X-Magazine-Fallback"))
+        self.assertEqual(res.getheader("X-Magazine-Limited"), "1")
+        self.assertEqual(res.getheader("X-Magazine-Account"), "-")      # older relays pass it on too
+        err = json.loads(body)["error"]
+        self.assertEqual(err["type"], "rate_limit_error")
+        self.assertIn(" b ", err["message"])
+
+    def test_the_soonest_return_counts_a_cooldown_that_lasts_longer_than_the_window(self):
+        orch = self.orchestrator(a=usage(100, 1), b=usage(100, 2), c=usage(10, 3))
+        mag.set_cooldown("c", "seven_day", time.time() + 1.5 * DAY)
+        mag.set_cooldown("a", "seven_day", time.time() + 4 * DAY)
+        orch.invalidate()
+        slug, at = orch.next_free("claude")
+        self.assertEqual(slug, "c")
+        self.assertAlmostEqual(at, time.time() + 1.5 * DAY, delta=60)
+
+    def test_accounts_waiting_for_a_new_sign_in_are_not_reported_as_at_their_limit(self):
+        orch = self.orchestrator(a={**usage(10, 1), "dead": True}, b={**usage(10, 1), "dead": True},
+                                 c={**usage(10, 1), "dead": True})
+        self.serve(orch)
         res, _ = self.post()
         self.assertEqual(res.status, 503)
         self.assertEqual(res.getheader("X-Magazine-Fallback"), "no-account")
@@ -457,16 +479,16 @@ class StaleRecords(ServerBase):
             self.readings[slug] = self.stale(100, 1)       # still spent
         calls = self.counted_probe()
         self.serve(orch)
-        self.assertEqual(self.post()[0].status, 503)
+        self.assertEqual(self.post()[0].status, 429)
         self.assertEqual(sorted(calls), ["a", "b", "c"])
-        self.assertEqual(self.post()[0].status, 503)
+        self.assertEqual(self.post()[0].status, 429)
         self.assertEqual(sorted(calls), ["a", "b", "c"])
 
     def test_a_fresh_record_is_trusted_without_measuring_again(self):
         orch = self.orchestrator(a=usage(100, 1), b=usage(100, 2), c=usage(100, 3))
         calls = self.counted_probe()
         self.serve(orch)
-        self.assertEqual(self.post()[0].status, 503)
+        self.assertEqual(self.post()[0].status, 429)
         self.assertEqual(calls, [])
 
     def test_a_cooldown_and_a_model_hold_are_lifted_when_the_fresh_reading_has_room(self):
@@ -621,9 +643,20 @@ class ClientRelay(ServerBase):
         self.ask()
         self.assertEqual(len(down.requests), 2)                       # not asked again for every request
 
-    def test_no_usable_account_on_the_server_falls_back_to_the_local_login(self):
+    def test_when_every_account_is_at_its_limit_claude_code_is_told_so(self):
+        # この PC のログインで送り直すと、そのログインの上限（別の戻り時刻）で止まって紛らわしい
         for slug in ("a", "b", "c"):
             self.srv.orch._usage[slug] = usage(100, 1)
+        res, body = self.ask()
+        self.assertEqual(res.status, 429)
+        self.assertIn("magazine", json.loads(body)["error"]["message"])
+        self.assertIsNone(res.getheader("X-Magazine-Account"))
+        self.assertEqual(self.direct.requests, [])
+        self.assertNotIn("remote_paying", mag.state())
+
+    def test_no_usable_account_for_another_reason_falls_back_to_the_local_login(self):
+        for slug in ("a", "b", "c"):
+            self.srv.orch._usage[slug] = {**usage(10, 1), "dead": True}
         res, body = self.ask()
         self.assertEqual(body, b'{"direct":true}')
         self.assertEqual(self.direct.tokens(), [self.LOCAL])

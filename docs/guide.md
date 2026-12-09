@@ -345,12 +345,22 @@ provider.
 | Situation | What happens |
 | --- | --- |
 | The provider answers 429 or 401 for the chosen account | The server sets that account aside and re-sends the same request on the next one; the client sees only the final answer |
-| No account on the server is usable | The server answers 503 and the client sends the request with its own login |
+| Every account on the server is at its limit | The server answers 429 with a message naming the account that comes back first and when; the client passes it to Claude Code or Codex |
+| No account on the server is usable for another reason (all waiting for a new sign-in, none registered, or the request was refused with 403) | The server answers 503 and the client sends the request with its own login |
 | The server cannot be reached | The client sends the request with its own login, and notifies at most once an hour |
 | The server key is rejected | Same; `mag connect` must be run again with the current key |
 
 Falling back to the machine's own login keeps work going, and it means usage of that
 account can be spent even when the server considered every account used up.
+
+The server does not let the client fall back when every account is at its limit. Until
+2026-12-10 it did, and the machine's own login was usually spent too: Claude Code then
+stopped with that login's limit ("You've hit your weekly limit · resets …" with that
+login's reset time). The message named neither the server nor its accounts, so it read as
+a failure of the server's switching, with usage still left elsewhere. Claude Code shows the
+server's 429 as `API Error: Request rejected (429) · magazine: …` and does not retry it.
+The reply carries `X-Magazine-Account: -`, so relays older than this change also pass it
+on instead of falling back.
 
 ### Which account pays
 
@@ -375,7 +385,7 @@ account can be spent even when the server considered every account used up.
   seconds), including long-lived-token accounts that are otherwise measured every 30
   minutes. When no account is usable for a request, the accounts whose readings are
   older than a minute are measured on the spot (each at most every two minutes) before
-  the server answers 503. When a reading shows the window has room, the cooldown or set-aside
+  the server answers. When a reading shows the window has room, the cooldown or set-aside
   is removed before its recorded end. A limit recorded less than five minutes earlier is
   kept regardless: the usage endpoint can lag behind the 429 that set it. `mag use NAME`
   on an account recorded as spent measures it at once.
@@ -453,6 +463,15 @@ the machine's own account was charged. For the same reason, a sign-in from befor
 last renewal is still treated as the machine's own for 12 hours, and a keychain that does
 not answer for a moment does not make the relay forget the sign-in or the server key.
 
+The relay opens only connections from Claude Code itself, found with `lsof` and `ps`;
+connections from other programs pass through untouched, because opening them would fail
+on the relay's certificate. On a busy machine those lookups can time out. A connection
+whose sender cannot be found is opened as Claude Code's (after a second lookup with a
+15-second wait): passing it through sent the conversation on the machine's own login
+without a log line, and on 2026-12-09 several conversations stopped together with that
+login's limit while the server had accounts left. Both cases are logged once an hour
+with a count (`relay: …`).
+
 Pointing Claude Code at the server with `ANTHROPIC_BASE_URL` and using the server key as
 its token works for conversations, but Claude Code then has no login for anything else
 and turns off Remote Control and some tools, so the relay remains the entry point.
@@ -514,8 +533,9 @@ copy out.
 
 The job then draws on every account on the server, chosen per request by the same
 rules as for a connected machine, so it keeps working for as long as one account has
-usage left. There is no local sign-in to fall back on: when the server has no usable
-account the request fails with 503. Features that need a Claude account of the job's
+usage left. There is no local sign-in to fall back on: when every account is at its
+limit the request fails with 429 naming the first account back, and when no account is
+usable for another reason it fails with 503. Features that need a Claude account of the job's
 own (claude.ai connectors, Artifacts) are unavailable in this mode.
 
 The server runs in the same supervised service as the relay (`com.magazine.relay` on
