@@ -872,6 +872,36 @@ class RemoteCommands(ServerBase):
         orch.renew_codex()
         self.assertEqual(renewed, ["rt-own-soon"])                    # renewed once: it is no longer due
 
+    def test_a_codex_sign_in_rejected_before_its_expiry_is_renewed_at_once(self):
+        # ChatGPT が、期限まで日数の残るトークンを「expired」の 401 で断り始めた（2026-12-12）
+        import base64
+
+        def auth(rt, exp_in):
+            claims = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + exp_in}).encode()).decode().rstrip("=")
+            return {"tokens": {"access_token": f"h.{claims}.s", "refresh_token": rt, "account_id": "acct"}}
+
+        self.add_account("cx", provider="codex")
+        mag.codex_store_auth("cx", auth("rt", 6 * DAY))
+        renewed = []
+
+        def refresh(a, timeout=20):
+            renewed.append(a["tokens"]["refresh_token"])
+            return auth(a["tokens"]["refresh_token"] + "-next", 10 * DAY), None
+        self.patch("codex_refresh", refresh)
+        orch = self.orchestrator()
+        orch.renew_codex()
+        self.assertEqual(renewed, [])                                  # six days left: not due by its expiry
+        pick = {"slug": "cx", "pool": "", "model": None}
+        self.assertEqual(orch.observe("codex", pick, 401, {}), "401")
+        self.assertEqual(orch.candidates("codex"), [])
+        orch.tick(3600)
+        self.assertEqual(renewed, ["rt"])
+        self.assertEqual(mag.codex_stored_auth("cx")["tokens"]["refresh_token"], "rt-next")
+        self.assertEqual(orch.candidates("codex"), ["cx"])             # back in use with the new sign-in
+        orch.observe("codex", pick, 401, {})
+        orch.tick(3600)
+        self.assertEqual(renewed, ["rt"])                              # refresh tokens are single-use: not again within 10 minutes
+
     def test_a_codex_sign_in_that_cannot_be_renewed_is_reported_once_an_hour(self):
         import base64
         claims = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + DAY}).encode()).decode().rstrip("=")

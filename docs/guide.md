@@ -443,6 +443,16 @@ time the application renews it (checked every 60 seconds by the background servi
   needs it was rejected: the refresh token would sit unused for as long as Codex is not
   used, and a sign-in that has expired in the meantime is only discovered when someone
   needs it. A renewal that fails is logged on the server, at most once an hour.
+  ChatGPT can also reject an access token days before its expiry ("Your authentication
+  token has expired", 2026-12-12, with six days left). When a conversation is refused
+  with 401, the server renews that sign-in within a second and puts the account back,
+  at most once every 10 minutes because each refresh token works once. Before this, the
+  account stayed set aside until two days before the expiry, and every machine sent its
+  Codex conversations on its own sign-in meanwhile.
+- Codex's usage is read by running `codex app-server` with a temporary home. It starts
+  copying plugins into that home in the background (git); the server stops it together
+  with those child processes, and a home that still cannot be removed is left for a
+  later sweep instead of replacing the reading with "Directory not empty".
 - `mag disconnect` withdraws what the machine lent. `mag connect … --no-lend` never
   lends; the machine's own account is then only used by that machine's fallback.
 

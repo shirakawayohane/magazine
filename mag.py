@@ -38,6 +38,7 @@ import re
 import secrets
 import select
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -1601,6 +1602,48 @@ def codex_worst(only_after: float = None) -> dict | None:
     return {**w, "plan": lim.get("plan"), "reached": lim.get("reached"), "ts": lim["ts"]}
 
 
+CODEX_LIMITS_TMP_PREFIX = "mag-codex-limits-"
+
+
+def _stop_process_group(proc) -> None:
+    """start_new_session で起こしたプロセスを、その子プロセスごと止める。
+
+    新しいセッションの先頭なので、プロセスグループの番号は本体の PID と同じ。本体が先に
+    終わっても、グループに残った子プロセス（git など）へは同じ番号で届く。
+    """
+    def send(kill: bool) -> None:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill() if kill else proc.terminate()
+        if not IS_WINDOWS:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL if kill else signal.SIGTERM)
+
+    send(False)
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        send(True)
+        proc.wait()
+        return
+    if not IS_WINDOWS:
+        time.sleep(0.2)            # 子プロセスが SIGTERM で終わるのを少し待ち、残っていれば止める
+        send(True)
+
+
+def codex_sweep_temp_homes(older_than: float = 600.0) -> None:
+    """消せずに残った、残量を読むための一時ホームを消す（作ってから 10 分以上たったもの）。"""
+    base = tempfile.gettempdir()
+    with contextlib.suppress(OSError):
+        for name in os.listdir(base):
+            path = os.path.join(base, name)
+            if not name.startswith(CODEX_LIMITS_TMP_PREFIX) or not os.path.isdir(path):
+                continue
+            with contextlib.suppress(OSError):
+                if now() - os.stat(path).st_mtime >= older_than:
+                    shutil.rmtree(path, ignore_errors=True)
+
+
 def codex_rate_limits(auth: dict, timeout: float = 15) -> dict:
     """Read account limits without inference or rotating shared credentials."""
     import tempfile
@@ -1613,7 +1656,12 @@ def codex_rate_limits(auth: dict, timeout: float = 15) -> dict:
 
     # External-token login keeps the running Codex session's refresh token intact.
     # The temporary home has neither user config/MCP servers nor stored credentials.
-    with tempfile.TemporaryDirectory(prefix="mag-codex-limits-") as home:
+    # codex app-server は起動するとすぐ、裏でプラグインを一時ホームの .tmp/plugins-clone-* へ
+    # 取り込み始める（git）。止めた後もその子プロセスが書き続けると、一時ホームを消せずに
+    # 「Directory not empty」が残量の代わりに表示されていた（2026-12-12）。子プロセスごと止め、
+    # 消せなかった一時ホームは結果に影響させずに残す（後で掃除する）。
+    codex_sweep_temp_homes()
+    with tempfile.TemporaryDirectory(prefix=CODEX_LIMITS_TMP_PREFIX, ignore_cleanup_errors=True) as home:
         proc = None
         reader = None
         try:
@@ -1621,7 +1669,8 @@ def codex_rate_limits(auth: dict, timeout: float = 15) -> dict:
                 [find_codex_bin(), "app-server"],
                 env={**os.environ, "CODEX_HOME": home}, cwd=home,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+                stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                **({"creationflags": 0x00000200} if IS_WINDOWS else {"start_new_session": True}))
             messages = queue.Queue()
             deadline = time.monotonic() + timeout
 
@@ -1691,13 +1740,7 @@ def codex_rate_limits(auth: dict, timeout: float = 15) -> dict:
                                "現在の残量を取得できませんでした。mag limits --refresh で再試行できます")}
         finally:
             if proc is not None:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
+                _stop_process_group(proc)
                 if reader is not None:
                     reader.join(timeout=2)
                 proc.stdin.close()
@@ -6757,6 +6800,8 @@ class Orchestrator:
         self._recorded = {}        # slug -> state へ残量を書いた時刻
         self._asked = {}           # slug -> 残量を取りに行った時刻
         self._renew_failed = {}    # slug -> Codex のログインの更新に失敗した時刻
+        self._renew_now = set()    # 期限の前に断られた（401）Codex のアカウント。次の周回で更新する
+        self._renewed_at = {}      # slug -> 401 を受けて更新した時刻
         self._polled = 0.0
         self._claude_auth = RelayAuth()
         self._codex_auth = CodexRelayAuth()
@@ -7009,6 +7054,8 @@ class Orchestrator:
             self.hold(slug, "", ORCH_HOLD_AUTH, "401")
             with self._lock:
                 self.reprobe.add(slug)
+                if prov == "codex":
+                    self._renew_now.add(slug)
             self.wake.set()
             return "401"
         if status == 403:
@@ -7270,6 +7317,39 @@ class Orchestrator:
         self.invalidate()
         return bool(self.candidates(prov, model, exclude))
 
+    def renew_rejected_codex(self) -> None:
+        """期限の前に 401 で断られた Codex のログインを、すぐ更新する。
+
+        アクセストークンの期限（10 日）より前に、ChatGPT 側で無効にされることがある
+        （2026-12-12 に、期限まで 6 日残ったトークンが「expired」で断られ始めた）。期限を見て
+        更新するだけでは、期限の 2 日前まで外したままになり、その間の会話は各 PC の
+        ログインへ流れていた。更新は 10 分に 1 回まで（refresh token を使い捨てるため）。
+        """
+        with self._lock:
+            todo, self._renew_now = self._renew_now, set()
+        for slug in todo:
+            a = find_account(slug) or {}
+            if (not a or a.get("lent") or now() - self._renewed_at.get(slug, 0.0) < 600
+                    or now() - self._renew_failed.get(slug, 0.0) < 3600):
+                continue
+            self._renewed_at[slug] = now()
+            try:
+                _auth, dead, checked = codex_fresh_locked(slug, verify=True)
+            except Exception as e:
+                _auth, dead, checked = None, f"{type(e).__name__}: {e}", False
+            if dead:
+                self._renew_failed[slug] = now()
+                log(f"server: {slug} が断られたので（401）ログインを更新しようとしましたが、できません（{dead}）。"
+                    f"`mag login codex {self.label(slug)}` で入れ直してください")
+            elif checked:
+                with self._codex_auth._lock:
+                    self._codex_auth._tokens.pop(slug, None)
+                with self._lock:
+                    for key in [k for k, why in self._hold_why.items() if k[0] == slug and why == "401"]:
+                        self._hold.pop(key, None)
+                        self._hold_why.pop(key, None)
+                log(f"server: {slug} が期限の前に断られた（401）ので、ログインを更新して戻しました")
+
     def renew_codex(self) -> None:
         """自前の Codex のログインを、会話が来なくても期限の前に更新する。借り物は貸した PC が更新する。"""
         for a in accounts():
@@ -7313,6 +7393,8 @@ class Orchestrator:
 
     def tick(self, interval: float) -> None:
         """サーバーの周回ごとに呼ぶ。必要な分だけ残量を取り直す。"""
+        if self._renew_now:
+            self.renew_rejected_codex()
         if now() - self._polled >= interval:
             self._polled = now()
             clear_expired_cooldowns()

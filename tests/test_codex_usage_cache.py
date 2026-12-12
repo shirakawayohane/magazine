@@ -3,6 +3,12 @@ import argparse
 import contextlib
 import io
 import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
 from unittest.mock import patch
 
 from test_mag import Base, mag
@@ -38,14 +44,76 @@ class CodexRateLimits(Base):
                 return 0
 
         proc = Process()
-        with patch.object(mag.subprocess, "Popen", return_value=proc) as launch:
+        proc.pid = 4242424
+        with patch.object(mag.subprocess, "Popen", return_value=proc) as launch, \
+                patch.object(mag.os, "killpg", create=True) as killpg:
             value = mag.codex_rate_limits(self.auth)
+        if not mag.IS_WINDOWS:
+            self.assertEqual(killpg.call_args.args[0], proc.pid)      # git などの子プロセスも止める
         self.assertTrue(proc.stopped)
         self.assertTrue(proc.stdout.closed)
         self.assertNotIn("must-not-be-sent", proc.sent)
         self.assertNotIn("exec", launch.call_args.args[0])
         self.assertEqual(launch.call_args.args[0][-1], "app-server")
         return value
+
+    @unittest.skipIf(mag.IS_WINDOWS, "POSIX process groups")
+    def test_a_child_still_writing_into_the_temporary_home_does_not_hide_the_reading(self):
+        # codex app-server は裏でプラグインを一時ホームへ取り込み続ける（2026-12-12 に
+        # 「Directory not empty」が残量の代わりに表示された）
+        work = tempfile.mkdtemp(prefix="magazine-fake-codex-")
+        self.addCleanup(shutil.rmtree, work, True)
+        tmp = os.path.join(work, "tmp")
+        os.makedirs(tmp)
+        fake = os.path.join(work, "codex")
+        with open(fake, "w") as f:
+            f.write(f"""#!{sys.executable}
+import json, os, subprocess, sys
+home = os.environ["CODEX_HOME"]
+writer = (
+    "import os, time\\n"
+    "d = os.path.join(os.environ['CODEX_HOME'], '.tmp', 'plugins-clone-x', 'plugins')\\n"
+    "os.makedirs(d, exist_ok=True)\\n"
+    "n = 0\\n"
+    "while True:\\n"
+    "    n += 1\\n"
+    "    open(os.path.join(d, str(n)), 'w').close()\\n"
+    "    time.sleep(0.001)\\n")
+child = subprocess.Popen([sys.executable, "-c", writer], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+open(os.path.join(home, "..", "writer-{{}}.pid".format(os.path.basename(home))), "w").write(str(child.pid))
+for line in sys.stdin:
+    req = json.loads(line)
+    result = {{}}
+    if req["method"] == "account/rateLimits/read":
+        result = {{"rateLimitsByLimitId": {{"codex": {{"primary": {{
+            "usedPercent": 20, "windowDurationMins": 10080, "resetsAt": 2000000000}}}}}}}}
+    print(json.dumps({{"id": req["id"], "result": result}}), flush=True)
+""")
+        os.chmod(fake, 0o755)
+        self.patch("find_codex_bin", lambda: fake)
+        with patch.object(mag.tempfile, "tempdir", tmp):
+            result = mag.codex_rate_limits(self.auth)
+        self.assertEqual(result.get("windows", [{}])[0].get("pct"), 20, result)
+        with open(next(os.path.join(tmp, n) for n in os.listdir(tmp) if n.startswith("writer-"))) as f:
+            pid = int(f.read())
+        time.sleep(0.3)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)                                      # the writer was stopped with the server
+
+    def test_temporary_homes_left_behind_are_swept_later(self):
+        tmp = tempfile.mkdtemp(prefix="magazine-sweep-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        old = os.path.join(tmp, mag.CODEX_LIMITS_TMP_PREFIX + "old")
+        new = os.path.join(tmp, mag.CODEX_LIMITS_TMP_PREFIX + "new")
+        other = os.path.join(tmp, "someone-else")
+        for d in (old, new, other):
+            os.makedirs(os.path.join(d, ".tmp", "plugins-clone-x"))
+        hour_ago = time.time() - 3600
+        os.utime(old, (hour_ago, hour_ago))
+        os.utime(other, (hour_ago, hour_ago))
+        with patch.object(mag.tempfile, "tempdir", tmp):
+            mag.codex_sweep_temp_homes()
+        self.assertEqual(sorted(os.listdir(tmp)), sorted([os.path.basename(new), "someone-else"]))
 
     def test_zero_usage_and_codex_bucket_selected_over_model_bucket(self):
         result = self.read_reply({
