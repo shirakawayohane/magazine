@@ -711,6 +711,29 @@ class RemoteCommands(ServerBase):
         self.assertEqual(seen[0]["argv"], ["remove", "b"])
         self.assertEqual([a["slug"] for a in mag.accounts()], ["a", "b", "c"])   # nothing ran locally
 
+    def test_a_server_slow_to_answer_is_waited_for(self):
+        # The server's machine was stalled (out of memory): the first health check gave up after 2 s.
+        self.connect()
+        self.patch("server_run_cli", lambda req: (200, {"rc": 0, "stdout": "from server\n", "stderr": ""}))
+        real, calls = mag.remote_health, []
+        self.patch("remote_health", lambda link, timeout=2.0: (calls.append(timeout), len(calls) > 1 and real(link, timeout))[1])
+        rc, out, err = self.run_cli("status")
+        self.assertEqual((rc, out), (0, "from server\n"), err)
+        self.assertIn("waiting for", err)
+        self.assertNotIn("no answer", err)
+
+    def test_a_server_that_never_answers_is_reported_after_the_wait(self):
+        with mag.edit_state() as s:
+            s["remote"] = {"url": "https://mag.example.invalid"}
+        calls = []
+        self.patch("remote_health", lambda link, timeout=2.0: calls.append(timeout) and False)
+        started = time.monotonic()
+        err = mag.remote_wait(mag.remote_link(), 1.5)
+        self.assertGreaterEqual(time.monotonic() - started, 1.4)
+        self.assertIn("no answer", err)
+        self.assertIn("waited 1.5 s", err)
+        self.assertGreater(len(calls), 1)               # checked again, not only once
+
     def test_only_account_commands_can_be_run_remotely(self):
         for argv in (["server", "off"], ["connect", "http://x"], ["relay", "off"], ["watch"], [], "limits"):
             status, payload = mag.server_run_cli({"argv": argv})

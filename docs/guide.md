@@ -332,6 +332,12 @@ After `mag connect`, `claude`, `codex` and `agy` are started as usual. `mag stat
 `limits`, `list`, `use`, `next`, `remove`, `rename` and `login` act on the server's
 accounts. `mag disconnect` returns the machine to its own sign-ins.
 
+Those commands, and `mag connect`, wait up to 20 seconds for the server to answer,
+checking again every second, before they report "no answer". A server that is running
+can still take more than 2 seconds to answer when its machine is short of memory: on
+2026-12-14 another job on the server's machine filled its memory and swap, and `mag status`
+reported the running server as not answering after a single 2-second check.
+
 ### How a request is routed
 
 The client side is the [relay](#relay-switch-only-the-usage) that already exists:

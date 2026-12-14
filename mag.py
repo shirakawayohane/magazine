@@ -8292,16 +8292,29 @@ def tunnel_supervise() -> None:
         log(f"tunnel: {cmd[-1]} へ ssh のトンネルを張ります")
 
 
-def remote_wait(link: RemoteLink, timeout: float = 20.0) -> str | None:
+def remote_wait(link: RemoteLink, timeout: float = 20.0, say: bool = False) -> str | None:
     """サーバーに届くのを待つ。届かない理由を返す。
 
     ssh 経由で、常駐のトンネルがまだ無ければ、このコマンドの間だけ自分で張る。
+    URL で繋ぐときは、timeout まで確かめ直す。サーバーの PC がメモリ不足などで詰まると、
+    動いていても 2 秒では答えないことがあり、それを「応答がない」と言わないため。
+    say なら、待ち始めたことを stderr に出す（黙って 20 秒止まると、固まったように見える）。
     """
     if remote_health(link):
         return None
     cmd = tunnel_command(remote_conf())
     if cmd is None:
-        return T(f"no answer from {link.url}", f"{link.url} から応答がありません")
+        if say:
+            print(T(f"waiting for {link.url} to answer (up to {timeout:g} s)…",
+                    f"{link.url} の応答を待っています（最大 {timeout:g} 秒）…"), file=sys.stderr)
+        until = time.monotonic() + timeout
+        while (left := until - time.monotonic()) > 0:
+            time.sleep(min(1.0, left))
+            left = until - time.monotonic()
+            if left > 0 and remote_health(link, min(5.0, left)):
+                return None
+        return T(f"no answer from {link.url} (waited {timeout:g} s)",
+                 f"{link.url} から応答がありません（{timeout:g} 秒待ちました）")
     import atexit
     proc, spawned = None, 0
     until = time.monotonic() + timeout
@@ -8334,7 +8347,7 @@ def remote_cli(argv: list, stdin: str | None = None) -> int:
     """`mag …` をサーバーで実行し、結果をそのまま表示する。"""
     link = remote_link()
     try:
-        if err := remote_wait(link):
+        if err := remote_wait(link, say=True):
             raise RemoteError(err)
         status, _hdr, body = link.request("POST", SERVER_PREFIX + "/cli",
                                           {"argv": argv, "lang": LANG, "stdin": stdin},
@@ -8588,7 +8601,7 @@ def cmd_connect(args) -> int:
         s["remote"] = conf
     _REMOTE_KEY[1] = None
     link = remote_link()
-    info, err = None, remote_wait(link)
+    info, err = None, remote_wait(link, say=True)
     if not err:
         try:
             status, _hdr, body = link.request("GET", SERVER_PREFIX + "/info")
