@@ -382,7 +382,15 @@ on instead of falling back.
   `seven_day_threshold` (99.5%): such an account stops at the limit instead of billing,
   and the 429 it returns is retried on the next account.
 - `mag use NAME` puts one account first until it reaches 100%; `mag use --auto` returns
-  to the automatic order.
+  to the automatic order. The server also returns to the automatic order by itself once
+  the chosen account runs out: its 5-hour or weekly window reaches 100%, or it is set
+  aside by a limit. A spent model window such as `7d/Fable` does not count, because the
+  account still serves other models. Only readings taken after the choice count, so a
+  stale record does not undo a choice made by someone who knows the window has started
+  again. Before 2026-12-14 the choice was dropped only for requests without a model
+  window, which Claude conversations never are: a choice made on 12/10 outlived the
+  account running out on 12/11, and when its week started again on 12/14 every model
+  went back to it, ahead of accounts whose weeks reset sooner.
 - Usage is read from the usage endpoint every `server_usage_interval` seconds (300), and
   from the rate-limit headers of every response in between.
 - **A recorded limit is not trusted for long.** A limit can end upstream before the time

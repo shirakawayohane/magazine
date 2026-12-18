@@ -200,6 +200,51 @@ class Ordering(ServerBase):
         self.assertEqual(orch.pick("claude")["slug"], "b")
         self.assertTrue(mag.manually_selected("b"))
 
+    def pin(self):
+        return (mag.state().get("manual_selection") or {}).get("claude")
+
+    def test_a_manual_choice_used_up_is_dropped_when_every_request_names_a_model(self):
+        # 2026-12-14: a choice made on 12/10 outlived the account running out on 12/11, and when its
+        # week started again every model went back to it, ahead of accounts resetting sooner.
+        fable = "claude-fable-5-2"
+        orch = self.orchestrator(a=usage(10, 1, fable=0), b=usage(10, 3, fable=0))
+        mag.do_load("b", "manual")
+        orch.invalidate()
+        self.assertEqual(orch.pick("claude", fable)["slug"], "b")
+        mag.set_cooldown("b", "seven_day", time.time() + 3600)
+        orch.invalidate()
+        self.assertEqual(orch.pick("claude", fable)["slug"], "a")
+        self.assertIsNone(self.pin())
+        with mag.edit_state() as st:
+            st["cooldowns"].pop("b")
+        orch.invalidate()
+        self.assertEqual(orch.pick("claude", fable)["slug"], "a")   # the week starting again does not bring it back
+
+    def test_a_manual_choice_whose_week_is_spent_is_dropped(self):
+        orch = self.orchestrator(a=usage(10, 1, fable=0), b=usage(10, 3, fable=0))
+        mag.do_load("b", "manual")
+        orch.invalidate()
+        orch._usage["b"] = usage(100, 3, fable=0)
+        self.assertEqual(orch.pick("claude", "claude-fable-5-2")["slug"], "a")
+        self.assertIsNone(self.pin())
+
+    def test_a_manual_choice_out_of_one_model_is_kept_for_the_others(self):
+        orch = self.orchestrator(a=usage(10, 1, fable=0), b=usage(10, 3, fable=0))
+        mag.do_load("b", "manual")
+        orch.invalidate()
+        orch._usage["b"] = usage(10, 3, fable=100)
+        self.assertEqual(orch.pick("claude", "claude-fable-5-2")["slug"], "a")
+        self.assertEqual(self.pin(), "b")
+        self.assertEqual(orch.pick("claude", "claude-opus-5-5")["slug"], "b")
+
+    def test_a_reading_from_before_the_choice_does_not_drop_it(self):
+        # Whoever chose it may know that its week has started again; the server reads it again first.
+        orch = self.orchestrator(a=usage(10, 1), b=usage(100, 3))
+        mag.do_load("b", "manual")
+        orch.invalidate()
+        self.assertEqual(orch.pick("claude", "claude-opus-5-5")["slug"], "a")
+        self.assertEqual(self.pin(), "b")
+
     def test_a_newly_registered_account_is_measured_without_waiting_for_the_full_poll(self):
         orch = self.orchestrator(a=usage(10, 1), b=usage(10, 3))
         self.readings["c"] = usage(100, 2)

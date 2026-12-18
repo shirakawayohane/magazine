@@ -2207,6 +2207,8 @@ def set_current(provider: str, slug: str, *, manual: bool = False) -> None:
         selected = s.setdefault("manual_selection", {})
         if manual:
             selected[provider] = slug
+            # The server drops the choice once the account runs out, judged on readings taken after this.
+            s.setdefault("manual_since", {})[provider] = now()
             # A deliberate retry supersedes an earlier (possibly preventive) cooldown.
             s.setdefault("cooldowns", {}).pop(slug, None)
         else:
@@ -6984,11 +6986,40 @@ class Orchestrator:
                 self.wake.set()
                 continue
             self._used[slug] = now()
-            self.note_paying(prov, pool, slug, stand_in=bool(exclude))
+            self.note_paying(prov, pool, slug)
+            if not exclude:          # 1 件だけ別のアカウントで送り直したときは、選択を残す
+                self.drop_spent_pin(prov, slug)
             return {"slug": slug, "pool": pool, "model": model, **cred}
         return None
 
-    def note_paying(self, prov: str, pool: str, slug: str, stand_in: bool = False) -> None:
+    def drop_spent_pin(self, prov: str, slug: str) -> None:
+        """`mag use` で選んだアカウントを使い切って次へ移ったら、以後は自動の順番に戻す。
+
+        Claude の会話はどれもモデル別の枠（Opus・Fable など）で選ぶので、選択を外す判断は
+        モデルに関係なく、そのアカウント全体の枠（5h・7d）か上限の記録で行う。7d/Fable だけを
+        使い切ったときは残す（ほかのモデルはまだそのアカウントで送れる）。一時的に外している・
+        再ログイン待ちのときも残す。枠は選んだあとに読んだ残量で判断する: 選ぶ前の古い記録で
+        外すと、空いたと知って選んだ人の選択を、読み直す前に消してしまう。
+        """
+        v = self.view()
+        st = v["state"]
+        pin = (st.get("manual_selection") or {}).get(prov)
+        if not pin or pin == slug:
+            return
+        ok, _reset, why = self.usable(prov, pin, "", None, v)
+        if ok or why in ("held", "needs re-login"):
+            return
+        since = float((st.get("manual_since") or {}).get(prov) or 0)
+        if why != "cooldown" and (self.usage_of(pin, st).get("ts") or 0) < since:
+            return
+        with edit_state() as s:
+            pins = s.get("manual_selection") or {}
+            if pins.get(prov) == pin:
+                pins.pop(prov, None)
+        log(f"server: 手動で選んだ {pin} を使い切ったので（{why}）、自動の順番に戻します")
+        self.invalidate()
+
+    def note_paying(self, prov: str, pool: str, slug: str) -> None:
         with self._lock:
             if self._paying.get((prov, pool)) == slug:
                 return
@@ -7005,11 +7036,6 @@ class Orchestrator:
                     s["current"] = cur
                     s.setdefault("last_switch_by", {})[prov] = now()
                     s["last_switch"] = now()
-                # 手動で選んだアカウントを使い切って次へ移ったら、以後は自動の順番に戻す
-                # （1 件だけ別のアカウントで送り直したときは、選択を残す）
-                pins = s.get("manual_selection") or {}
-                if pins.get(prov) and pins[prov] != slug and not stand_in:
-                    pins.pop(prov, None)
         self.invalidate()
 
     def credentials_changed(self) -> None:
