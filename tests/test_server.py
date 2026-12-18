@@ -237,6 +237,13 @@ class Ordering(ServerBase):
         self.assertEqual(self.pin(), "b")
         self.assertEqual(orch.pick("claude", "claude-opus-5-5")["slug"], "b")
 
+    def test_the_account_marked_in_use_is_one_that_requests_go_to(self):
+        # Every Claude conversation names a model window, so the mark stayed on an account released long before.
+        orch = self.orchestrator(a=usage(10, 1, fable=0), b=usage(100, 3, fable=0))
+        mag.set_current("claude", "b")
+        self.assertEqual(orch.pick("claude", "claude-fable-5-2")["slug"], "a")
+        self.assertEqual(mag.get_current("claude"), "a")
+
     def test_a_reading_from_before_the_choice_does_not_drop_it(self):
         # Whoever chose it may know that its week has started again; the server reads it again first.
         orch = self.orchestrator(a=usage(10, 1), b=usage(100, 3))
@@ -1027,6 +1034,26 @@ class RemoteCommands(ServerBase):
         self.assertEqual(mag.codex_stored_auth("cx")["tokens"]["refresh_token"], "rt-next")
         self.assertEqual(orch.candidates("codex"), ["cx"])
         self.assertEqual(readings, [])
+
+    def test_a_renewed_codex_sign_in_updates_the_plan_shown(self):
+        import base64
+
+        def jwt(claims):
+            return "h." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".s"
+
+        def auth(plan, rt):
+            return {"tokens": {"access_token": jwt({"exp": time.time() + 9 * DAY}), "refresh_token": rt, "account_id": "acct",
+                               "id_token": jwt({"email": "cx@example.com",
+                                                "https://api.openai.com/auth": {"chatgpt_plan_type": plan}})}}
+        self.add_account("cx", provider="codex")
+        accs = mag.accounts()
+        next(a for a in accs if a["slug"] == "cx")["plan"] = "pro"
+        mag.save_accounts(accs)
+        mag.codex_store_auth("cx", auth("pro", "rt"))
+        self.patch("codex_refresh", lambda a, timeout=20: (auth("promax", "rt-next"), None))
+        _auth, dead, checked = mag.codex_fresh_locked("cx", verify=True)
+        self.assertEqual((dead, checked), (None, True))
+        self.assertEqual(mag.find_account("cx")["plan"], "promax")
 
     def test_a_lent_codex_sign_in_keeps_no_refresh_token(self):
         with contextlib.redirect_stdout(io.StringIO()):

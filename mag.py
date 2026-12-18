@@ -920,7 +920,25 @@ def codex_ensure_fresh(slug: str | None, auth: dict, verify: bool = False) -> tu
         return auth, None, False     # 通信できないだけ。生死は分からない
     if slug:
         codex_store_auth(slug, new)
+        codex_note_plan(slug, new)
     return new, None, True
+
+
+def codex_note_plan(slug: str, auth: dict) -> None:
+    """更新したログインのプランを登録に写す。
+
+    プランは登録したときの id_token から取っていたので、後でプランを変えても
+    `mag status` に古いプランが出続けた（2026-12-17 に promax へ変えたあとも pro と出ていた）。
+    """
+    plan = codex_identity(auth).get("plan")
+    if not plan:
+        return
+    accs = accounts()
+    a = next((x for x in accs if x.get("slug") == slug), None)
+    if a is None or a.get("plan") == plan:
+        return
+    a["plan"] = plan
+    save_accounts(accs)
 
 
 def codex_sync_live() -> str | None:
@@ -7026,11 +7044,15 @@ class Orchestrator:
             prev = self._paying.get((prov, pool))
             self._paying[(prov, pool)] = slug
         log(f"server: {prov}{'/' + pool if pool else ''} の枠: {prev or '-'} → {slug}")
+        with self._lock:
+            payers = {v for (p, _pool), v in self._paying.items() if p == prov}
         with edit_state() as s:
             s.setdefault("paying", {}).setdefault(prov, {})[pool] = slug
-            if not pool:
-                cur = s.get("current")
-                cur = dict(cur) if isinstance(cur, dict) else ({"claude": cur} if cur else {})
+            cur = s.get("current")
+            cur = dict(cur) if isinstance(cur, dict) else ({"claude": cur} if cur else {})
+            # `mag status` の ▶。Claude の会話はどれもモデル別の枠で選ぶので、全体の枠（pool ""）の
+            # 持ち主だけを見ていると、もう使っていないアカウントに ▶ が残り続けた
+            if not pool or cur.get(prov) not in payers:
                 if cur.get(prov) != slug:
                     cur[prov] = slug
                     s["current"] = cur
