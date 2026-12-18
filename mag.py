@@ -6800,7 +6800,7 @@ class Orchestrator:
         self._recorded = {}        # slug -> state へ残量を書いた時刻
         self._asked = {}           # slug -> 残量を取りに行った時刻
         self._renew_failed = {}    # slug -> Codex のログインの更新に失敗した時刻
-        self._renew_now = set()    # 期限の前に断られた（401）Codex のアカウント。次の周回で更新する
+        self._renew_now = set()    # 期限の前に断られた（401）・残量を読めない Codex のアカウント。次の周回で更新する
         self._renewed_at = {}      # slug -> 401 を受けて更新した時刻
         self._polled = 0.0
         self._claude_auth = RelayAuth()
@@ -7317,6 +7317,59 @@ class Orchestrator:
         self.invalidate()
         return bool(self.candidates(prov, model, exclude))
 
+    def codex_limit_blocks(self, slug: str, v: dict | None = None) -> bool:
+        """この Codex のアカウントを、上限の記録（使い切った枠・cooldown・429 での除外）で外しているか。"""
+        ok, _reset, why = self.usable("codex", slug, "", None, v or self.view())
+        if ok or why == "needs re-login":
+            return False
+        if why == "held":
+            with self._lock:
+                return any(k[0] == slug and w == "429" and self._hold.get(k, 0.0) > now()
+                           for k, w in self._hold_why.items())
+        return True
+
+    def measure_codex(self, slug: str) -> None:
+        """上限の記録で外している Codex のアカウントを、推論を使わずに測り直す。
+
+        Codex の残量は会話の応答ヘッダーでしか分からず、外したアカウントには会話を送らないので、
+        記録が古くなっても戻り時刻まで外したままになる。プランの変更で枠が早く戻ることがある
+        （2026-12-17 に pro から promax へ変わって週の枠が戻ったのに、サーバーは 12/15 に
+        読んだ 100% を 12/22 まで信じ、Codex の会話をすべて 429 で断っていた）。
+        読めないときは、たいていアクセストークンが期限より前に無効にされている（同じ日に
+        「token_expired」の 401 だった）。ログインを更新して、もう一度測る。
+        """
+        self._asked[slug] = now()
+        try:
+            lim = codex_probe(slug, timeout=30) or {}
+        except Exception as e:
+            lim = {"error": f"{type(e).__name__}: {e}"}
+        wins = [w for w in lim.get("windows") or [] if isinstance(w, dict)]
+        if not wins:
+            if not lim.get("dead"):
+                with self._lock:
+                    self._renew_now.add(slug)
+                self.wake.set()
+            return
+        ts = lim.get("ts") or now()
+        with self._lock:
+            self._usage[slug] = {"windows": wins, "ts": ts}
+        record_limits(slug, {"windows": wins, "ts": ts})
+        if not any(_spent(w, 99.0) for w in wins):
+            back = []
+            if cooldown_left(slug) > 0:
+                with edit_state() as s:
+                    (s.get("cooldowns") or {}).pop(slug, None)
+                back.append("cooldown")
+            with self._lock:
+                for key in [k for k, w in self._hold_why.items() if k[0] == slug and w == "429"]:
+                    self._hold.pop(key, None)
+                    self._hold_why.pop(key, None)
+                    back.append("429")
+            pct = max(w.get("pct") or 0 for w in wins)
+            log(f"server: {slug} の枠を測り直したら空いていた（{pct:.0f}%）ので戻しました"
+                + (f"（{', '.join(back)} の記録を消しました）" if back else ""))
+        self.invalidate()
+
     def renew_rejected_codex(self) -> None:
         """期限の前に 401 で断られた Codex のログインを、すぐ更新する。
 
@@ -7339,8 +7392,8 @@ class Orchestrator:
                 _auth, dead, checked = None, f"{type(e).__name__}: {e}", False
             if dead:
                 self._renew_failed[slug] = now()
-                log(f"server: {slug} が断られたので（401）ログインを更新しようとしましたが、できません（{dead}）。"
-                    f"`mag login codex {self.label(slug)}` で入れ直してください")
+                log(f"server: {slug} が断られた（401）か残量を読めないのでログインを更新しようとしましたが、"
+                    f"できません（{dead}）。`mag login codex {self.label(slug)}` で入れ直してください")
             elif checked:
                 with self._codex_auth._lock:
                     self._codex_auth._tokens.pop(slug, None)
@@ -7348,7 +7401,9 @@ class Orchestrator:
                     for key in [k for k, why in self._hold_why.items() if k[0] == slug and why == "401"]:
                         self._hold.pop(key, None)
                         self._hold_why.pop(key, None)
-                log(f"server: {slug} が期限の前に断られた（401）ので、ログインを更新して戻しました")
+                log(f"server: {slug} が期限の前に断られた（401）か残量を読めないので、ログインを更新しました")
+                if self.codex_limit_blocks(slug):
+                    self.measure_codex(slug)
 
     def renew_codex(self) -> None:
         """自前の Codex のログインを、会話が来なくても期限の前に更新する。借り物は貸した PC が更新する。"""
@@ -7374,6 +7429,9 @@ class Orchestrator:
         accs = accounts()
         threads = [threading.Thread(target=self.refresh, args=(a["slug"],), daemon=True)
                    for a in accs if provider_of(a) == "claude"]
+        v = self.view()
+        threads += [threading.Thread(target=self.measure_codex, args=(a["slug"],), daemon=True)
+                    for a in accs if provider_of(a) == "codex" and self.codex_limit_blocks(a["slug"], v)]
         for t in threads:
             t.start()
         deadline = now() + 40.0

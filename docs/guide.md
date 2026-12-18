@@ -455,6 +455,15 @@ time the application renews it (checked every 60 seconds by the background servi
   at most once every 10 minutes because each refresh token works once. Before this, the
   account stayed set aside until two days before the expiry, and every machine sent its
   Codex conversations on its own sign-in meanwhile.
+- A Codex account set aside by a recorded limit is measured again every round (300
+  seconds) without spending a request. Codex usage otherwise only arrives in the headers
+  of conversation responses, and an account set aside receives no conversations, so the
+  record stood until its reset time even when the week had started again early. On
+  2026-12-17 a plan change (pro to promax) started a new week, and the server kept the
+  100% it had read on 12/15 and refused every Codex conversation with 429 until the
+  recorded reset on 12/22. When the measurement fails, the access token has usually been
+  revoked early (that day it was "token_expired"), so the server renews the sign-in, at
+  most once every 10 minutes, and measures again.
 - Codex's usage is read by running `codex app-server` with a temporary home. It starts
   copying plugins into that home in the background (git); the server stops it together
   with those child processes, and a home that still cannot be removed is left for a

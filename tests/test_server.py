@@ -939,6 +939,50 @@ class RemoteCommands(ServerBase):
         self.assertEqual(len([m for m in logged if "更新できません" in m]), 1)
         self.assertEqual(mag.codex_stored_auth("cx")["tokens"]["refresh_token"], "rt")
 
+    def codex_spent_on_record(self):
+        """A Codex account the server read at 100% days ago (2026-12-15), and whose week has started again since."""
+        import base64
+        claims = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + 4 * DAY}).encode()).decode().rstrip("=")
+        self.add_account("cx", provider="codex")
+        mag.codex_store_auth("cx", {"tokens": {"access_token": f"h.{claims}.s", "refresh_token": "rt", "account_id": "acct"}})
+        mag.record_limits("cx", {"windows": [{"pct": 100, "window_minutes": 10080, "resets_at": time.time() + 4 * DAY}],
+                                 "ts": time.time() - DAY})
+        week_left = {"windows": [{"key": "primary", "pct": 24.0, "window_minutes": 10080,
+                                  "resets_at": time.time() + 6 * DAY}], "ts": time.time()}
+        return week_left
+
+    def test_a_codex_account_held_back_by_an_old_reading_is_measured_again(self):
+        week_left = self.codex_spent_on_record()
+        probed = []
+        self.patch("codex_probe", lambda slug, timeout=15: (probed.append(slug), week_left)[1])
+        orch = self.orchestrator()
+        self.assertEqual(orch.candidates("codex"), [])
+        orch.poll()
+        self.assertEqual(probed, ["cx"])
+        self.assertEqual(orch.candidates("codex"), ["cx"])
+        orch.poll()
+        self.assertEqual(probed, ["cx"])                               # one with room left is not measured again
+
+    def test_a_codex_reading_that_fails_renews_the_sign_in_and_measures_again(self):
+        # 2026-12-17: a plan change reset the week and the server's token was refused as "token_expired"
+        week_left = self.codex_spent_on_record()
+        readings = [{"error": "could not read current usage"}, week_left]
+        self.patch("codex_probe", lambda slug, timeout=15: readings.pop(0))
+        renewed = []
+
+        def refresh(a, timeout=20):
+            renewed.append(a["tokens"]["refresh_token"])
+            return {"tokens": {**a["tokens"], "refresh_token": "rt-next"}}, None
+        self.patch("codex_refresh", refresh)
+        orch = self.orchestrator()
+        orch.poll()
+        self.assertEqual((renewed, orch.candidates("codex")), ([], []))
+        orch.tick(3600)
+        self.assertEqual(renewed, ["rt"])
+        self.assertEqual(mag.codex_stored_auth("cx")["tokens"]["refresh_token"], "rt-next")
+        self.assertEqual(orch.candidates("codex"), ["cx"])
+        self.assertEqual(readings, [])
+
     def test_a_lent_codex_sign_in_keeps_no_refresh_token(self):
         with contextlib.redirect_stdout(io.StringIO()):
             mag.lend_register("codex", "cx", {"tokens": {"access_token": "at", "refresh_token": "no", "account_id": "acct"}},
